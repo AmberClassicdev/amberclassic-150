@@ -1,0 +1,158 @@
+using Amberline.Core;
+
+namespace Amberline.Simulation.Combat;
+
+/// <summary>Map1 structure protection state machine.</summary>
+public static class ProtectionRules
+{
+    public static void Recompute(WorldState world, bool engaged, Action<Entity>? changed = null)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        if (!engaged) return;
+        // Batch 563: the Basic Tutorial's structures are the TutorialScript's (OnTutorialInit pairs SetInvulnerable with SetTargetable on
+        // each, TutorialScript.txt proto 0.3 pc 0080-0123, and later events release them). This ladder is Map1's LevelScript port, so on
+        // map 3 it only reports what the script left.
+        if (GameMaps.AramMatch)
+        {
+            RecomputeAram(world, changed);
+            return;
+        }
+        if (MapDefinitions.OnTutorial)
+        {
+            foreach (var structure in world.Entities.Values.Where(entity =>
+                         IsTurret(entity) || entity.Kind is EntityKind.Inhibitor or EntityKind.Nexus).ToArray())
+            {
+                if (structure.ProtectionSent == structure.Protected) continue;
+                structure.ProtectionSent = structure.Protected;
+                changed?.Invoke(structure);
+            }
+            return;
+        }
+
+        var byName = world.Entities.Values
+            .Where(entity => !string.IsNullOrEmpty(entity.Name) &&
+                             (entity.Kind is EntityKind.Turret or EntityKind.Inhibitor or
+                              EntityKind.Nexus || entity.UnitType is UnitType.Turret or UnitType.Structure))
+            .GroupBy(entity => entity.Name, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+
+        foreach (var turret in world.Entities.Values.Where(IsTurret))
+        {
+            var tier = MapDefinitions.TurretTiers.TryGetValue(turret.Name, out var value)
+                ? value : TurretTier.Outer;
+            // Nexus turrets are computed once from team inhibitor state below.
+            // Setting them false here would emit a false/true pair every scan.
+            if (tier == TurretTier.Nexus) continue;
+            var protectedState = tier switch
+            {
+                TurretTier.Outer => false,
+                TurretTier.Fountain => true,
+                TurretTier.Inner or TurretTier.Inhibitor =>
+                    MapDefinitions.TurretFront.TryGetValue(turret.Name, out var frontName) &&
+                    byName.TryGetValue(frontName, out var front) && front.Alive,
+                _ => false,
+            };
+            Set(turret, protectedState, changed);
+        }
+
+        foreach (var inhibitor in world.Entities.Values.Where(entity => entity.Kind == EntityKind.Inhibitor))
+        {
+            var guard = MapDefinitions.TurretGuardsInhibitor
+                .FirstOrDefault(pair => string.Equals(pair.Value, inhibitor.Name, StringComparison.Ordinal)).Key;
+            var protectedState = false;
+            if (!string.IsNullOrEmpty(guard))
+            {
+                var cursor = guard;
+                for (var depth = 0; depth < 3 && cursor is not null; depth++)
+                {
+                    if (byName.TryGetValue(cursor, out var turret) && turret.Alive)
+                    {
+                        protectedState = true;
+                        break;
+                    }
+
+                    cursor = MapDefinitions.TurretFront.TryGetValue(cursor, out var next) ? next : null;
+                }
+            }
+
+            Set(inhibitor, protectedState, changed);
+        }
+
+        // Map1/LevelScript.luaobj (Map4's has the same three steps for its one HQ tower):
+        // HandleDestroyedObject (proto 0.14) releases the team's HQ towers (HQ_TOWER1/2) when a
+        // dampener dies, and the nexus too when both HQ towers are already gone; DeactivateCorrectStructure
+        // (proto 0.7) releases the nexus when the second HQ tower dies; and the dampener respawn
+        // handler (proto 0.13) runs ApplyBarracksRespawnReductions (proto 0.12), which re-locks the HQ
+        // and every standing HQ tower once the team's barracks count is back to 3 (pc 0147-0198 and
+        // 0340-0390). So the HQ towers are locked while every dampener stands, and the nexus while every
+        // dampener stands or an HQ tower does. A fallen HQ tower is never re-locked: GetTurret answers Nil
+        // for it. Batch 764: the 16 October latch read proto 0.13 alone and kept the releases for good.
+        foreach (var team in new[] { Team.Order, Team.Chaos })
+        {
+            var inhibitors = world.Entities.Values
+                .Where(entity => entity.Kind == EntityKind.Inhibitor && entity.Team == team)
+                .ToArray();
+            // A world without dampeners has nothing to guard its HQ towers.
+            var dampenersStand = inhibitors.Length > 0 && inhibitors.All(entity => entity.Alive);
+            var nexusTurrets = world.Entities.Values.Where(entity => IsTurret(entity) &&
+                entity.Team == team && MapDefinitions.TurretTiers.TryGetValue(entity.Name, out var tier) &&
+                tier == TurretTier.Nexus).ToArray();
+            foreach (var turret in nexusTurrets) Set(turret, turret.Alive && dampenersStand, changed);
+
+            var nexusProtected = dampenersStand || nexusTurrets.Any(entity => entity.Alive);
+            foreach (var nexus in world.Entities.Values.Where(entity => entity.Kind == EntityKind.Nexus && entity.Team == team))
+                Set(nexus, nexusProtected, changed);
+        }
+    }
+
+    public static void Engage(WorldState world, Action<Entity>? changed = null) => Recompute(world, true, changed);
+
+    /// <summary>
+    /// NOT RETAIL (Amber Classic, ARAM on Map3, <see cref="GameMaps.IsAram"/>): one lane, so a team's turrets fall from the front back. A
+    /// turret is protected while one of its team's turrets farther from its own nexus stands; the inhibitor while any of its team's
+    /// turrets stands; the nexus while its team's inhibitor stands. The tutorial's script ladder does not run on this map in CLASSIC.
+    /// </summary>
+    internal static void RecomputeAram(WorldState world, Action<Entity>? changed)
+    {
+        foreach (var team in new[] { Team.Order, Team.Chaos })
+        {
+            var nexus = world.Entities.Values.FirstOrDefault(entity => entity.Kind == EntityKind.Nexus && entity.Team == team);
+            double Depth(Entity unit) => nexus is null ? 0.0 :
+                Math.Sqrt((unit.Position.X - nexus.Position.X) * (unit.Position.X - nexus.Position.X) +
+                          (unit.Position.Z - nexus.Position.Z) * (unit.Position.Z - nexus.Position.Z));
+            // The fountain turret (Amber Classic's, MapDefinitions.AramOrderShrine) is always protected and guards nothing.
+            foreach (var shrine in world.Entities.Values.Where(entity => IsTurret(entity) && entity.Team == team && entity.Name is MapDefinitions.AramOrderShrine or MapDefinitions.AramChaosShrine))
+                Set(shrine, true, changed);
+            var turrets = world.Entities.Values.Where(entity => IsTurret(entity) && entity.Team == team && !(entity.Name is MapDefinitions.AramOrderShrine or MapDefinitions.AramChaosShrine)).ToArray();
+            foreach (var turret in turrets)
+                Set(turret, turrets.Any(other => other.Alive && Depth(other) > Depth(turret) + 1.0), changed);
+            var inhibitors = world.Entities.Values.Where(entity => entity.Kind == EntityKind.Inhibitor && entity.Team == team).ToArray();
+            foreach (var inhibitor in inhibitors) Set(inhibitor, turrets.Any(turret => turret.Alive), changed);
+            if (nexus is not null) Set(nexus, inhibitors.Any(inhibitor => inhibitor.Alive), changed);
+        }
+    }
+
+    private static bool IsTurret(Entity entity) => entity.Kind == EntityKind.Turret || entity.UnitType == UnitType.Turret;
+
+    private static void Set(Entity entity, bool value, Action<Entity>? changed)
+    {
+        // A structure's targetability is the same bit, and the ladder owns both. Map1's shipped
+        // AllowDamageOnBuildings always moves them together (LevelScript.txt:1643-1660 pairs
+        // SetInvulnerable(t,true) with SetNotTargetableToTeam(t,true,enemyTeam) on every guarded
+        // tower, and SetInvulnerable(t,false) with SetTargetable(t,true) on the released front
+        // tower), and ProtocolCombatTransport / MatchRuntime / ReplicationTruth already report
+        // IsTargetableToTeam from Protected alone (SFlagNontargetableEnemy vs SFlagTargetableToAll).
+        // Reconciling here is what undoes a script SetNotTargetableToTeam that outlives the
+        // guard it was written for: AllowDamageOnBuildings re-arms every tower at 10s, so a tower
+        // this ladder has since released would otherwise stay locked out of minion target scans.
+        entity.NotTargetableToAlly = false;
+        entity.NotTargetableToEnemy = value;
+        entity.Protected = value;
+        // The level script's SetInvulnerable writes Protected before this ladder runs (LevelScriptHost), so a comparison with
+        // Protected swallowed the engage protection of the inner towers: the server held them protected while the clients
+        // kept the unprotected state they were last sent. The transition is judged against what the clients were sent.
+        if (entity.ProtectionSent == value) return;
+        entity.ProtectionSent = value;
+        changed?.Invoke(entity);
+    }
+}

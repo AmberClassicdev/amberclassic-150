@@ -1,0 +1,55 @@
+# Build output
+**/bin/
+**/obj/
+artifacts/
+.artifacts/
+**/native/enet/build/
+**/native/exehost/build/
+.tools/
+.vs/
+*.user
+
+# Never commit client files, game data, captures or local state (see CONTRIBUTING.md)
+*.exe
+*.dll
+*.pdb
+*.swf
+*.inibin
+*.luaobj
+*.troybin
+*.raf
+*.raf.dat
+*.dds
+*.tga
+*.sco
+*.scb
+*.skn
+*.skl
+*.anm
+*.wpk
+*.bnk
+*.fsb
+*.pcap
+*.pcapng
+*.dmp
+/DATA/
+/*/DATA/
+/LEVELS/
+/*/LEVELS/
+/captures/
+/*/captures/
+/platform-data/
+/*/platform-data/
+/logs/
+/*/logs/
+# The checks are in each line folder (126/, 132/) and in host/.
+/*/tests/*/Fixtures/*
+!/*/tests/*/Fixtures/blowfish.json
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Local release files
+*.AppImage
+*.zip

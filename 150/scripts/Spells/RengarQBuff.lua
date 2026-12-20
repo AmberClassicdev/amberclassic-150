@@ -1,0 +1,2 @@
+-- Rengar, Savagery: the ready effects on his weapon and claw, 5 s (the stub's AutoBuffActivateEffect; see RengarQ.lua).
+-- NOT RETAIL: written for Amberline. The attack itself is RengarQBuffBonusInternal's.

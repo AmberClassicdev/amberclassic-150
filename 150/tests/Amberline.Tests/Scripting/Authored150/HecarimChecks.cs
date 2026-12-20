@@ -1,0 +1,146 @@
+using Amberline.Core;
+using Amberline.Core.Buffs;
+using Amberline.Simulation.Spells.Bb;
+using static Amberline.Tests.BbM3;
+
+namespace Amberline.Tests;
+
+/// <summary>
+/// 1.0.0.150: Hecarim plays from the scripts written for 150 (150/scripts; NOT RETAIL, the 150 client ships his scripts with their PreLoad only).
+/// The figures are the 150 inibin numbers the scripts read (HecarimRapidSlash, HecarimW, HecarimRamp, HecarimUlt).
+/// </summary>
+public static class Authored150HecarimChecks
+{
+    private static Match Arena(int rank = 5)
+    {
+        var match = new Match("Hecarim", foeChampion: "Ezreal");
+        match.Learn(rank);
+        match.Hero.Position = new Position2(7000, 7000);
+        match.Foe.Position = new Position2(7250, 7000);
+        match.Ally.Position = new Position2(3000, 3000);
+        match.Refill();
+        return match;
+    }
+
+    private static double Dist(Position2 a, Position2 b) => Math.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Z - b.Z) * (a.Z - b.Z));
+
+    [Check("scripting.authored150-hecarim-closure-loads")]
+    public static void ClosureLoads()
+    {
+        var module = new BbChampionModule("Hecarim");
+        foreach (var name in new[] { "CharScriptHecarim", "HecarimPassive", "HecarimRapidSlash", "HecarimRapidSlash2", "HecarimW", "HecarimDefileLifeLeech", "HecarimDefileLifeLeechMinion",
+                     "HecarimRamp", "HecarimRampSpeed", "HecarimRampAttack", "HecarimRampStunCheck", "HecarimWVFX", "HecarimUlt", "HecarimUltSound", "HecarimUltMissile", "HecarimRampMarker" })
+            TestAssert.True(module.ScriptNames.Contains(name, StringComparer.OrdinalIgnoreCase), $"{name} is in the closure");
+    }
+
+    [Check("scripting.authored150-hecarim-rampage-cleaves-and-stacks")]
+    public static void Rampage()
+    {
+        using var match = Arena();
+        TestAssert.True(match.Cast(0, match.Hero), "Rampage casts");
+        match.Advance(0.6);
+        var hits = HitsOn(match, "Foe");
+        TestAssert.True(hits.Count == 1, $"the foe is cleaved ({string.Join(" | ", match.Log.Hits)})");
+        TestAssert.Near(190, hits[0].Raw, 1.0, "190 + 0.6 bonus AD (none) at rank 5");
+        TestAssert.True(Buff(match.Hero, "HecarimRapidSlash2") is not null, "a Rampage stack");
+        var first = match.Hero.SpellCooldowns[0];
+        match.Hero.SpellCooldowns[0] = 0;
+        match.Refill();
+        TestAssert.True(match.Cast(0, match.Hero), "Rampage casts again");
+        match.Advance(0.6);
+        TestAssert.True(match.Hero.SpellCooldowns[0] < first - 0.5, $"one stack shortens the cooldown by 1 s ({first:0.00} -> {match.Hero.SpellCooldowns[0]:0.00})");
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failure");
+    }
+
+    [Check("scripting.authored150-hecarim-spirit-of-dread-burns-and-heals")]
+    public static void SpiritOfDread()
+    {
+        using var match = Arena();
+        match.Hero.Health = match.Hero.MaxHealth - 500;
+        var before = match.Hero.Health;
+        TestAssert.True(match.Cast(1, match.Hero), "Spirit of Dread casts");
+        match.Advance(4.5);
+        var ticks = HitsOn(match, "Foe");
+        var total = ticks.Sum(hit => hit.Raw);
+        TestAssert.Near(260, total, 2.0, $"260 + 0.8 AP (none) over 4 s at rank 5 ({string.Join(" | ", match.Log.Hits)})");
+        var dealt = ticks.Sum(hit => hit.Dealt);
+        TestAssert.True(match.Hero.Health >= before + 0.29 * dealt, $"Hecarim heals 30% of the damage the foe takes ({before:0} -> {match.Hero.Health:0}, dealt {dealt:0})");
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failure");
+    }
+
+    [Check("scripting.authored150-hecarim-spirit-of-dread-shows-the-150-client-effects")]
+    public static void SpiritOfDreadPresentation()
+    {
+        using var match = Arena();
+        TestAssert.True(match.Cast(1, match.Hero), "Spirit of Dread casts");
+        match.Advance(2.0);
+        TestAssert.True(match.Log.Animations.Any(a => a.Contains("Spell2_Upperbody")), "the upper-body clip plays");
+        var effects = match.Log.EffectCalls.Select(e => e.Name.ToLowerInvariant()).ToList();
+        TestAssert.True(effects.Contains("hecarim_w_cas.troy") && effects.Contains("hecarim_defile.troy") && effects.Contains("hecarim_w_debuff.troy"), "cast, aura and drain effects");
+        TestAssert.True(match.Log.EffectCalls.Any(e => e.EnemyName == "hecarim_defile_red.troy"), "the enemy team sees the red aura");
+        TestAssert.True(effects.Contains("hecarim_w_heal_buf.troy"), "the syphon reaches Hecarim");
+        TestAssert.True(!effects.Contains("hunterscall_eff2.troy"), "no Warwick effect from the record's placeholder");
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failure");
+    }
+
+    [Check("scripting.authored150-hecarim-devastating-charge-speeds-and-knocks-back")]
+    public static void DevastatingCharge()
+    {
+        using var match = Arena();
+        match.Foe.Position = new Position2(7700, 7000);
+        match.Advance(0.3);
+        var baseSpeed = match.Hero.Speed;
+        TestAssert.True(match.Cast(2, match.Hero), "Devastating Charge casts");
+        match.Advance(0.3);
+        TestAssert.True(match.Hero.Speed > baseSpeed * 1.2, $"movement speed rises ({baseSpeed:0} -> {match.Hero.Speed:0})");
+        match.Hero.HeroAutoAcquire = true;
+        var foeBefore = match.Foe.Position;
+        for (var i = 0; i < 60 && HitsOn(match, "Foe").Count == 0; i++) match.Advance(0.05);
+        match.Advance(0.6);
+        var hit = HitsOn(match, "Foe").First();
+        // Riot's 1.0.0.151 traffic: one damage packet, the charge's damage alone (no basic attack's damage beside it).
+        TestAssert.True(HitsOn(match, "Foe").Count == 1, $"one hit ({string.Join(" | ", match.Log.Hits)})");
+        TestAssert.True(hit.Raw > 180 - 1 && hit.Raw < 360 + 1, $"the charged attack deals the charge's 180 to 360 at rank 5 alone ({hit.Raw:0}, AD {match.Hero.AttackDamage:0})");
+        TestAssert.True(match.Foe.Buffs.All(b => b.Name != "HecarimRampStunCheck"), "the 0.01 s stun mark is gone");
+        TestAssert.True(Buff(match.Hero, "HecarimRampSpeed") is null, "the charge is spent");
+        // The charged attack is the client's HecarimRampAttack (ExtraSpell2), and Hecarim charges through the point where the target stood.
+        TestAssert.True(match.Log.AttackSlots.Count >= 2, $"the attack is swapped for HecarimRampAttack and restored ({string.Join(" | ", match.Log.AttackSlots)})");
+        TestAssert.True(match.Log.Dashes.Any(d => d.Unit == match.Hero.NetId && d.Destination.X > foeBefore.X + 100), "Hecarim charges through the target's point");
+        TestAssert.True(match.Hero.Position.X > foeBefore.X + 100, $"Hecarim ends past the point ({match.Hero.Position.X:0})");
+        TestAssert.True(match.Foe.Position.X > foeBefore.X + 100, $"the foe is knocked back ({foeBefore.X:0} -> {match.Foe.Position.X:0})");
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failure");
+    }
+
+    [Check("scripting.authored150-hecarim-onslaught-charges-strikes-and-makes-flee")]
+    public static void Onslaught()
+    {
+        using var match = Arena(rank: 3);
+        match.Foe.Position = new Position2(7500, 7000);
+        TestAssert.True(match.Cast(3, match.Foe, at: new Position2(7400, 7000)), "Onslaught of Shadows casts");
+        var minion = LaneMinion(match, new Position2(7400, 7250));
+        minion.MaxHealth = minion.Health = 5000;
+        var fled = false;
+        var minionFled = false;
+        for (var step = 0; step < 20; step++)
+        {
+            match.Advance(0.1);
+            fled |= match.Foe.Buffs.Any(buff => buff.Name == "Flee" && buff.Type == BuffType.Flee);
+            minionFled |= minion.Buffs.Any(buff => buff.Type == BuffType.Flee);
+        }
+        // Riot's 1.0.0.151 traffic: the charge stops 55 short of the point.
+        TestAssert.True(Dist(match.Hero.Position, new Position2(7345, 7000)) < 30, $"Hecarim charges to 55 short of the point ({match.Hero.Position})");
+        // 1.0.0.150: the shockwave makes the enemies flee from Hecarim (Flee, BUFF_Flee), where a Fear wanders at random.
+        TestAssert.True(fled, "the shockwave adds Flee to the enemy");
+        TestAssert.True(!match.Foe.Buffs.Any(buff => buff.Name is "Flee" or "Fear"), "the flee has ended after its second, and no Fear was added");
+        TestAssert.True(match.Foe.Position.X > 7500 + 150 && Math.Abs(match.Foe.Position.Z - 7000) < 60,
+            $"the enemy ran straight away from Hecarim ({match.Foe.Position})");
+        TestAssert.True(match.Foe.ForcedMove is null, "the flee's walk is released");
+        TestAssert.True(minionFled && minion.Alive, $"a lane minion in the shockwave flees too ({minionFled} alive {minion.Alive} hp {minion.Health} {minion.Position} {string.Join(",", minion.Buffs.Select(b => b.Name))})");
+        TestAssert.True(minion.Position.Z > 7250 + 100, $"the minion ran away from Hecarim ({minion.Position})");
+        TestAssert.True(minion.ForcedMove is null, "the minion's walk is released");
+        var hits = HitsOn(match, "Foe");
+        TestAssert.True(hits.Count == 2, $"one rider hit and the shockwave ({string.Join(" | ", match.Log.Hits)})");
+        TestAssert.True(hits.Any(h => Math.Abs(h.Raw - 300) < 1) && hits.Any(h => Math.Abs(h.Raw - 200) < 1), "300 from the riders, 200 from the shockwave at rank 3");
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failure");
+    }
+}
