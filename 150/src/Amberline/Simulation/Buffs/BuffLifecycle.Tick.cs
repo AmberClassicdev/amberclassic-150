@@ -56,6 +56,14 @@ public sealed partial class BuffLifecycle
         // The popped shield is the shipped script's WillRemove interval (BansheesVeil.luaobj, SpellShield.luaobj): the flag stays until the
         // script's BuffOnUpdateStats swaps the shield out at its 0.25 s poll, so it is re-read from the script instances, not cleared.
         if (unit.ItemState.SpellShieldPopped) unit.ItemState.SpellShieldPopped = _services.Champions.SpellShieldPopped(unit);
+        // 1.0.0.150: the removes of the buffs this pass ends go out at its end (EndsOnPassEnd).
+        var pass = HoldsExpiryOneStep ? null : new object();
+        try { TickBuffsOf(unit, dt, push, pass); }
+        finally { if (pass is not null) FlushRenewalRemovals(pass); }
+    }
+
+    private void TickBuffsOf(Entity unit, double dt, bool push, object? pass)
+    {
         foreach (var buff in unit.Buffs.ToArray())
         {
             // Champion and damage callbacks can remove buffs and reuse their
@@ -147,11 +155,28 @@ public sealed partial class BuffLifecycle
                 // waits one step for that re-add, which takes the held slot and renews the client's copy (TakeRenewalSlot, AsHeldBuffUpdate); a
                 // lone expiry is sent one step late (EndTick). The server's expiry is not moved. Retail's order here is not recovered; retail
                 // footage shows no flicker.
-                if (buff.Payload.WireDurationMargin > 0.0) HoldRemoval(unit, buff.Slot, frame: null);
+                // 1.0.0.150: not on the holder's pass (ExpiryPassDue): the remove leaves in this frame, as Riot's did (HoldsExpiryOneStep).
+                if (pass is not null) HoldRemoval(unit, buff.Slot, frame: pass);
+                else if (buff.Payload.WireDurationMargin > 0.0) HoldRemoval(unit, buff.Slot, frame: null);
                 else RemoveBuff(unit, buff.Slot);
             }
         }
     }
+
+    /// <summary>
+    /// The wire grace above holds a lone expiry's remove one step for a re-add, which only a timer that ends on its own step needs. 1.0.0.150
+    /// (Riot 150/151 replays, 20 December 2026): a buff that ends on its holder's pass (<see cref="ExpiryPassDue"/>) sends its remove in that
+    /// frame. Urgot's R: the target's Suppression and UrgotSwapTarget (1 s) end in the frame of the UrgotSwapExecute add of UrgotSwap2's end
+    /// (replay 151 ac911a2d, 3 of 3 casts); ours left one step later, held. Over 17 247 timed buffs of the 150/151 replays, Riot's remove comes
+    /// 0 to 8 frames after the sent duration, 613 of them in the frame the duration ends; ours never came before the next step. A re-add on the
+    /// pass meets the lapsed buff before this (<see cref="EndLapsed"/>, unchanged).
+    /// </summary>
+    private bool HoldsExpiryOneStep => ExpiryPassDue is null;
+
+    // 1.0.0.150 (Riot 151 replay ac911a2d, Urgot's R, 3 of 3): a buff the holder's pass ends runs its deactivation at once, but its remove
+    // (0x79) leaves at the end of that pass, after the update hooks of the holder's other buffs: UrgotSwapExecute's end sent Slow (its
+    // OnBuffDeactivate), then the two arrows UrgotSwapMissile's update casts (0x3A), then the 0x79; ours sent the 0x79 before the arrows. The
+    // slot stays reserved until the remove leaves (HoldRemoval).
 
     /// <summary>
     /// 1.0.0.150 (Riot 150/151 spectator replays, 20 December 2026): a buff whose timer ran out is removed on its holder's next update pass
