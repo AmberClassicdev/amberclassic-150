@@ -17,31 +17,26 @@ SelfExecuteBuildingBlocks = {
       TargetObjectVar = "Owner", SpecificUnitOnlyVar = "Nothing", SpecificTeamOnly = TEAM_UNKNOWN, UseSpecificUnit = false,
       FOWTeam = TEAM_UNKNOWN, FOWTeamOverrideVar = "TeamID", FOWVisibilityRadius = 10, SendIfOnScreenOrDiscard = true,
       FollowsGroundTilt = false, FacesTarget = false } },
+  -- Fade, as Riot's 1.0.0.150/151 server sent it (73 casts): at the cast a fade to 0.2 over 0.75 s (the stealth buff comes ~0.85 s later);
+  -- without it the client has no model fade and Rengar stays opaque (the stealth status only hides him from the enemy's view).
+  { Function = BBPushCharacterFade, Params = { TargetVar = "Owner", FadeAmount = 0.2, fadeTime = 0.75, IDVar = "CastFade", IDVarTable = "CharVars" } },
   { Function = BBGetSpellEffect, Params = { DestVar = "Speed", Effect = 1, LevelVar = "Level" } },
   { Function = BBMath, Params = { Src1Var = "Speed", Src1Value = 0, Src2Value = 0.01, DestVar = "Speed", DestVarTable = "NextBuffVars", MathOp = MO_MULTIPLY } },
   -- The stealth comes about a second after the cast (LoL Wikia, Rengar/Strategy, revision before 2012-11-13: "not immediately turn
   -- invisible but after about a second"). The 1.0.0.150 client names the buff that waits: RengarR_Internal (it preloads RengarR).
   -- Choice: exactly 1 s, and the Effect2 seconds count from the stealth.
   { Function = BBSetVarInTable, Params = { DestVar = "Duration", DestVarTable = "NextBuffVars", SrcVar = "Duration" } },
+  { Function = BBGetSpellEffect, Params = { DestVar = "Reach", Effect = 3, LevelVar = "Level" } },
+  { Function = BBSetVarInTable, Params = { DestVar = "Reach", DestVarTable = "NextBuffVars", SrcVar = "Reach" } },
   { Function = BBSpellBuffAdd, Params = { TargetVar = "Owner", AttackerVar = "Owner", BuffName = "RengarR_Internal", BuffAddType = BUFF_REPLACE_EXISTING,
       StacksExclusive = true, BuffType = BUFF_Internal, MaxStack = 1, NumberOfStacks = 1, Duration = 1,
       BuffVarsTable = "NextBuffVars", TickRate = 0, CanMitigateDuration = false, IsHiddenOnClient = true } },
-  { Function = BBGetSpellEffect, Params = { DestVar = "Reach", Effect = 3, LevelVar = "Level" } },
-  -- The tracking runs through the wait and the stealth. RengarRTrack goes hidden: its 1.0.0.150 stub is a copy of Twisted Fate's Destiny
-  -- (BuffName Destiny, AutoBuffActivateEffect DestinyEye.troy), so a shown buff would put Destiny's eye and tooltip on the hunted champion;
-  -- the stub's own effect (Rengar_TeamIndicatorR) is sent by the script. Riot's 4.17 server never showed this buff (RiotZed, kit.rengar.r-traffic).
-  { Function = BBMath, Params = { Src1Var = "Duration", Src1Value = 0, Src2Value = 1, DestVar = "Duration", MathOp = MO_ADD } },
-  { Function = BBSetVarInTable, Params = { DestVar = "Duration", DestVarTable = "NextBuffVars", SrcVar = "Duration" } },
-  { Function = BBForEachUnitInTargetArea, Params = { AttackerVar = "Owner", CenterVar = "Owner", Range = 0, RangeVar = "Reach",
-      Flags = "AffectEnemies AffectHeroes ", IteratorVar = "Unit", InclusiveBuffFilter = true }, SubBlocks = {
-    { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Owner", BuffName = "RengarRTrack", BuffAddType = BUFF_REPLACE_EXISTING,
-        StacksExclusive = true, BuffType = BUFF_Internal, MaxStack = 1, NumberOfStacks = 1, Duration = 0, DurationVar = "Duration",
-        BuffVarsTable = "NextBuffVars", TickRate = 0, CanMitigateDuration = false, IsHiddenOnClient = true } },
-  } },
 }
 OnBuffActivateBuildingBlocks = {
   { Function = BBRequireVar, Params = { RequiredVar = "Speed", RequiredVarTable = "InstanceVars" } },
   { Function = BBSetStatus, Params = { TargetVar = "Owner", SrcValue = true, Status = SetStealthed } },
+  -- At the buff: 0.2 again over 0.1 s (Riot, 73 of 73).
+  { Function = BBPushCharacterFade, Params = { TargetVar = "Owner", FadeAmount = 0.2, fadeTime = 0.1, IDVar = "StealthFade", IDVarTable = "CharVars" } },
   -- As he disappears, as Riot's server (1.0.0.151 replays, 68 stealths): RengarRVanish on the ground where he stands (target Rengar, bound to
   -- nothing), then RengarREffect (stealth swirls, preloaded by the 1.0.0.150 stub with its Hunter variant inside) on him while he is
   -- stealthed. Riot sent RengarREffect to both teams (a Chaos Rengar's reached the spectator stream, which is Order's); it was ours
@@ -79,6 +74,20 @@ BuffOnUpdateStatsBuildingBlocks = {
   { Function = BBIncStat, Params = { Stat = IncPercentMovementSpeedMod, TargetVar = "Owner", DeltaVar = "Speed", DeltaVarTable = "InstanceVars", Delta = 0 } },
 }
 BuffOnUpdateActionsBuildingBlocks = {
+  -- The hunt, as Riot's server ran it (RiotZed kit.rengar.r-traffic, 4.17 replay: the 1.0.0.150 replays do not show the other team's
+  -- units): while RengarR lasts, every 0.26 s each enemy champion within the warning radius gets a mark on its head that is replaced by
+  -- the next one and lives 0.52 s (the pulse of the hunt) and Rengar sees it (RengarRTrack). The radius is the spell's Effect3;
+  -- Riot's alert stopped at about 1245. The 4.17 alert sound (rengar_base_r_alert_sound) has no 150 file.
+  { Function = BBExecutePeriodically, Params = { TimeBetweenExecutions = 0.26, TrackTimeVar = "LastPulse", TrackTimeVarTable = "InstanceVars",
+      ExecuteImmediately = true }, SubBlocks = {
+    { Function = BBSetVarInTable, Params = { DestVar = "Duration", DestVarTable = "NextBuffVars", SrcValue = 0.52 } },
+    { Function = BBForEachUnitInTargetArea, Params = { AttackerVar = "Owner", CenterVar = "Owner", Range = 0, RangeVar = "Reach",
+        RangeVarTable = "InstanceVars", Flags = "AffectEnemies AffectHeroes ", IteratorVar = "Unit", InclusiveBuffFilter = true }, SubBlocks = {
+      { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Owner", BuffName = "RengarRTrack", BuffAddType = BUFF_REPLACE_EXISTING,
+          StacksExclusive = true, BuffType = BUFF_Internal, MaxStack = 1, NumberOfStacks = 1, Duration = 0.52,
+          BuffVarsTable = "NextBuffVars", TickRate = 0, CanMitigateDuration = false, IsHiddenOnClient = true } },
+    } },
+  } },
   { Function = BBExecutePeriodically, Params = { TimeBetweenExecutions = 0.75, TrackTimeVar = "LastPoint", TrackTimeVarTable = "InstanceVars",
       ExecuteImmediately = false }, SubBlocks = {
     { Function = BBIncPAR, Params = { TargetVar = "Owner", Delta = 1, PARType = PAR_OTHER } },
@@ -89,6 +98,8 @@ BuffOnLaunchAttackBuildingBlocks = {
 }
 OnBuffDeactivateBuildingBlocks = {
   { Function = BBSetStatus, Params = { TargetVar = "Owner", SrcValue = false, Status = SetStealthed } },
+  -- Back to 1 over 0.5 s as the buff goes (Riot, every cast).
+  { Function = BBPushCharacterFade, Params = { TargetVar = "Owner", FadeAmount = 1, fadeTime = 0.5, IDVar = "EndFade", IDVarTable = "CharVars" } },
   { Function = BBSpellEffectRemove, Params = { EffectIDVar = "StealthFx", EffectIDVarTable = "InstanceVars" } },
   { Function = BBSpellEffectRemove, Params = { EffectIDVar = "HuntFx", EffectIDVarTable = "InstanceVars" } },
 }

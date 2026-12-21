@@ -31,6 +31,21 @@ public static class Authored150FioraChecks
             TestAssert.True(module.ScriptNames.Contains(name, StringComparer.OrdinalIgnoreCase), $"{name} is in the closure");
     }
 
+    [Check("scripting.authored150-fiora-tooltips-show-the-bonus-damage-and-the-regeneration")]
+    public static void Tooltips()
+    {
+        using var match = Arena();
+        match.Advance(0.8);
+        var duelist = Buff(match.Hero, "FioraDuelist");
+        TestAssert.True(duelist is not null, "Duelist is on Fiora");
+        TestAssert.Near(7 + match.Hero.Level, duelist!.Payload.TooltipValue1, 1e-3, "Duelist @f1@ = 7 + level");
+        var q = match.Hero.ScriptSpellTooltips[0][0];
+        var r = match.Hero.ScriptSpellTooltips[3][0];
+        TestAssert.True(q > 0, $"Lunge (+@f1@) is not 0 ({q:0.00}), Riposte's attack damage is bonus attack damage");
+        TestAssert.Near(q * 1.15 / 0.6, r, 1e-3, $"Blade Waltz (+@f1@) = 1.15 / 0.6 of Lunge's ({r:0.00} against {q:0.00})");
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failure");
+    }
+
     [Check("scripting.authored150-fiora-lunge-dashes-hits-and-recasts")]
     public static void Lunge()
     {
@@ -149,7 +164,7 @@ public static class Authored150FioraChecks
         match.Advance(3.0);
         var strikes = HitsOn(match, "Foe"); // Fiora cannot attack while she dances: every hit is a strike
         TestAssert.True(strikes.Count == 5, $"five strikes on the only enemy ({string.Join(" | ", match.Log.Hits)})");
-        TestAssert.Near(500, strikes[0].Raw, 1.0, "the first strike deals 500 + 1.2 bonus AD (none) at rank 3");
+        TestAssert.Near(500, strikes[0].Raw, 1.0, "the first strike deals 500 + 1.15 bonus AD (none) at rank 3");
         TestAssert.Near(125, strikes[1].Raw, 1.0, "a repeat strike deals 25%");
         TestAssert.True(Buff(match.Hero, "FioraDanceStatus") is null, "the dance is over");
         TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failure");
