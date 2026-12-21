@@ -57,12 +57,12 @@ public sealed partial class ClientReplicationStore
         if (_held.Count == 0 || hold && !_sendHeldFirst)
         {
             _sendHeldFirst = false;
-            if (routes is null) return [packet];
-            return [routes, packet];
+            if (routes.Count == 0) return [packet];
+            return [.. routes, packet];
         }
         _sendHeldFirst = false;
         var output = new List<PlaintextPacket>();
-        if (routes is not null) output.Add(routes);
+        output.AddRange(routes);
         output.AddRange(Drain());
         output.Add(packet);
         return output;
@@ -75,11 +75,10 @@ public sealed partial class ClientReplicationStore
     public IReadOnlyList<PlaintextPacket> TakeBatch(double now, bool force = false)
     {
         var routes = DrainRoutes();
-        if (!force && now - _lastBatch < BatchInterval - 1e-6) return routes is null ? [] : [routes];
+        if (!force && now - _lastBatch < BatchInterval - 1e-6) return routes;
         _lastBatch = now;
-        if (_held.Count == 0) return routes is null ? [] : [routes];
-        var output = new List<PlaintextPacket>();
-        if (routes is not null) output.Add(routes);
+        if (_held.Count == 0) return routes;
+        var output = new List<PlaintextPacket>(routes);
         output.AddRange(Drain());
         return output;
     }
@@ -167,6 +166,7 @@ public sealed partial class ClientReplicationStore
         foreach (var netId in _heldOrder)
         {
             var unit = _held[netId];
+            MarkUnconfirmed(netId, unit);
             var length = 5;
             byte setMaps = 0;
             for (var registry = 0; registry < Registries; registry++)
@@ -210,11 +210,25 @@ public sealed partial class ClientReplicationStore
         return packets;
     }
 
+    // The batch goes unsequenced, without acknowledgement: a lost one left a field the client never got as "already there" for good
+    // (a slot BBSealSpellSlot sealed then unsealed stayed greyed on the client until the next seal or a reconnect: Garen's Decisive
+    // Strike, Discord report of 20 December 2026). Each field a batch carries with a new value is sent once more by the next block that
+    // carries it (a hero's stat block comes every second), so one lost packet no longer leaves a stale field.
+    private void MarkUnconfirmed(uint netId, HeldUnit held)
+    {
+        if (!_units.TryGetValue(netId, out var unit)) return;
+        for (var registry = 0; registry < Registries; registry++)
+        {
+            unit.Unconfirmed[registry] |= held.Masks[registry] & ~unit.Repeat[registry];
+            unit.Repeat[registry] &= ~held.Masks[registry];
+        }
+    }
+
     private PlaintextPacket Finish(List<byte> output, int entries)
     {
         output[9] = (byte)entries;
-        // Riot's replays: every 0xC1 came on channel 4, unsequenced (ENet command 9), without acknowledgement. A lost packet leaves its
-        // fields as they were until they change again, as on Riot's server; a late one is dropped by the client's sync id gate.
+        // Riot's replays: every 0xC1 came on channel 4, unsequenced (ENet command 9), without acknowledgement. A late one is dropped by
+        // the client's sync id gate. A lost one: its new values go out once more with the next block that carries them (MarkUnconfirmed).
         return ProtocolEncoding.Packet(LeagueProtocolConstants.LowPriorityChannel, output.ToArray(), _heldEncrypt,
             LeaguePacketReliability.Unsequenced, [.. _heldReferences]);
     }

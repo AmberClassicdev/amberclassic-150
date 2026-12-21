@@ -15,12 +15,21 @@ namespace Amberline.Network.Replication;
 /// store cannot put in an entry (more than 127 points, off the grid, sync id 0 or 1) goes out as it was built.
 /// </para>
 /// <para>
-/// Known risk, Riot's too: an entry naming a unit the client lacks returns without reading its points, so the rest of that group is
-/// misread. Every route here was routed to a client that knows its unit, and the group leaves before any other packet.
+/// An entry naming a unit the client does not have yet is not lost: MovementHelper::HandleWaypoint (0x4c0c90) reads its points first,
+/// then keeps them for that net id (0x4c0f35) and goes on with the next entry. The sync id is checked per unit (the unit's movement
+/// component, vfunc +0x14), so a group whose sync id is lower than the one before is still applied to units it is new for.
 /// </para>
 /// </summary>
 public sealed partial class ClientReplicationStore
 {
+    /// <summary>
+    /// NOT RETAIL (owner's test switch, 20 December 2026; off by default): the WaypointGroups go out reliable on channel 4 instead of
+    /// unsequenced. Riot's 150 server sent them unsequenced, so a lost group is never sent again: the client keeps the unit on its old route
+    /// until the next one (a lane minion's refresh 2 s later, a hero's next order), then sets it on the new one, which can show as a small
+    /// teleport. With AMBERLINE_RELIABLE_ROUTES=1 in the server's environment, ENet sends a lost group again instead. For an A/B test only.
+    /// </summary>
+    public static bool ReliableRoutes { get; set; } = Environment.GetEnvironmentVariable("AMBERLINE_RELIABLE_ROUTES") == "1";
+
     /// <summary>The match's navigation bounds (the grid of the group's points); routes are not grouped without them.</summary>
     public NavigationBounds? RouteBounds { get; set; }
 
@@ -60,25 +69,47 @@ public sealed partial class ClientReplicationStore
         return true;
     }
 
-    private PlaintextPacket? DrainRoutes()
+    // The largest WaypointGroup seen in the 1.0.0.150 spectator replays is 732 bytes (players' 502-614). It is the largest seen, not a rule
+    // the client is known to follow; a group that would grow past it is sent as several, the routes kept in order.
+    private const int RouteGroupBytes = 745;
+
+    private List<PlaintextPacket> DrainRoutes()
     {
-        if (_routes.Count == 0 || RouteBounds is not { } bounds) return null;
-        using var writer = ProtocolEncoding.Writer(11 + _routes.Sum(route => 9 + route.Points.Length * 4), out var stream);
+        var packets = new List<PlaintextPacket>();
+        if (_routes.Count == 0 || RouteBounds is not { } bounds) return packets;
+        var routes = _routes.ToArray();
+        _routes.Clear();
+        var sync = _routeSync;
+        _routeSync = 0;
+        AddRouteGroups(packets, routes, sync, bounds);
+        return packets;
+    }
+
+    private void AddRouteGroups(List<PlaintextPacket> packets, ReadOnlySpan<(uint NetId, Position2[] Points)> routes, uint sync,
+        NavigationBounds bounds)
+    {
+        using var writer = ProtocolEncoding.Writer(11 + routes.Length * 12, out var stream);
         writer.Write(VisionPackets.TeleportOpcode); // 132 WaypointGroup (150 0x5E); teleports use the same packet
         writer.Write(0u);
-        writer.Write(_routeSync);
-        writer.Write((short)_routes.Count);
-        var references = new List<LeaguePacketEntityReference>(_routes.Count);
-        foreach (var (netId, points) in _routes)
+        writer.Write(sync);
+        writer.Write((short)routes.Length);
+        var references = new List<LeaguePacketEntityReference>(routes.Length);
+        foreach (var (netId, points) in routes)
         {
             VisionPackets.WriteWaypointEntry(writer, netId, points, bounds);
             references.Add(new LeaguePacketEntityReference(LeaguePacketEntityRole.Hero, netId));
         }
         writer.Flush();
-        _routes.Clear();
-        _routeSync = 0;
+        var bytes = ProtocolEncoding.Finish(stream);
+        if (routes.Length > 1 && bytes.Length > RouteGroupBytes)
+        {
+            var half = routes.Length / 2;
+            AddRouteGroups(packets, routes[..half], sync, bounds);
+            AddRouteGroups(packets, routes[half..], sync, bounds);
+            return;
+        }
         RouteGroups++;
-        return ProtocolEncoding.Packet(LeagueProtocolConstants.LowPriorityChannel, ProtocolEncoding.Finish(stream), _routeEncrypt,
-            LeaguePacketReliability.Unsequenced, [.. references]);
+        packets.Add(ProtocolEncoding.Packet(LeagueProtocolConstants.LowPriorityChannel, bytes, _routeEncrypt,
+            ReliableRoutes ? LeaguePacketReliability.Reliable : LeaguePacketReliability.Unsequenced, [.. references]));
     }
 }

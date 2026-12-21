@@ -232,7 +232,7 @@ public static class JayceChecks
         TestAssert.Equal(1, HitsOn(match, "Foe").Count(hit => Math.Abs(hit.Dealt - bonus) < 0.05), $"GtH Effect5 bonus magic damage ({string.Join(", ", HitsOn(match, "Foe"))})");
         TestAssert.True(Buff(match.Hero, "JaycePassiveMeleeAttack") is null, "the charge is spent");
     }
-    // The project owner, 20 December 2026 (0.1.17, "Jayce ne veut pas AA après une auto, range et melee"): the charged shot's buff played its _Passive clip
+    // the owner, 20 December 2026 (0.1.17, "Jayce ne veut pas AA après une auto, range et melee"): the charged shot's buff played its _Passive clip
     // locked in OnBuffDeactivate, which holds the owner's CanAttack until an unlock no script sends (BbNativeHandlers.PlayAnimation, batch 911),
     // so Jayce never swung again after the first hit of either form. The clips play unlocked (RiotZed kit.jayce.animation-traffic-416: flags 4).
     private static int SwingsAgainst(Match match, double seconds)
