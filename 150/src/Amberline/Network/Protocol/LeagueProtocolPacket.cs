@@ -34,6 +34,14 @@ public sealed class PlaintextPacket
     private readonly byte[] _plaintext;
     private readonly IReadOnlyList<LeaguePacketEntityReference> _entityReferences;
 
+    /// <summary>The same buff add with <see cref="MeetsLapsedBuff"/> set.</summary>
+    internal PlaintextPacket AsLapsedBuffRenewal() =>
+        new(Channel, _plaintext, Encrypt, Reliability, _entityReferences) { MeetsLapsedBuff = true, RenewsByCount150 = RenewsByCount150 };
+
+    /// <summary>The same buff add with <see cref="RenewsByCount150"/> set.</summary>
+    internal PlaintextPacket AsCountRenewal() =>
+        new(Channel, _plaintext, Encrypt, Reliability, _entityReferences) { MeetsLapsedBuff = MeetsLapsedBuff, RenewsByCount150 = true };
+
     internal PlaintextPacket(
         byte channel,
         byte[] plaintext,
@@ -58,6 +66,18 @@ public sealed class PlaintextPacket
 
     public LeaguePacketReliability Reliability { get; }
 
+    /// <summary>
+    /// 1.0.0.150: set on a buff add that meets, on the server, the copy whose time ran out and that waits for its holder's pass
+    /// (<c>BbBuffRuntime.MeetsLapsed</c>): the client still holds that copy, so the delivery renews it.
+    /// </summary>
+    public bool MeetsLapsedBuff { get; init; }
+
+    /// <summary>
+    /// 1.0.0.150: a buff add that, over a copy the client holds, goes out as the count packet (<c>BuffPayload.RenewsByCount150</c>). Read when the
+    /// buff is already gone at the flush: Kennen's KennenDoubleStrikeLive by the replace on 45 of 45, KennenMarkOfStorm by the count on 58 of 58.
+    /// </summary>
+    public bool RenewsByCount150 { get; init; }
+
     public IReadOnlyList<LeaguePacketEntityReference> EntityReferences => _entityReferences;
 
     /// <summary>
@@ -71,7 +91,8 @@ public sealed class PlaintextPacket
     {
         var plaintext = units is null ? _plaintext : Patch150Wire.ToClient(Channel, _plaintext, units);
         if (plaintext is null) return Array.Empty<byte>();
-        if (!Encrypt || plaintext.Length < LegacyBlowfish.BlockSize)
+        // The 150 client decrypts by length alone (receive 0x7ae735, 0x987a70: every packet of eight bytes or more), so for it Encrypt is not asked.
+        if ((!Encrypt && units is null) || plaintext.Length < LegacyBlowfish.BlockSize)
             return plaintext;
         ArgumentNullException.ThrowIfNull(cipher);
         return cipher.Encrypt(plaintext);

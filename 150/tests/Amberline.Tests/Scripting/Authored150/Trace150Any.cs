@@ -8,7 +8,7 @@ public static partial class ChampionLiveRegressionChecks
 {
     // TRACE150_CHAMPION=<name> (character folder name, e.g. MonkeyKing), TRACE150_GAP=<distance to Annie, default 350>,
     // TRACE150_WAIT=<seconds after each of the two casts of a slot, default 3> (Lee Sin's second casts need less),
-    // TRACE150_SLOTS=<slots, e.g. 02> (default 0123), TRACE150_PRE=<slot cast once first>, TRACE150_SKIN=<n>, TRACE150_MANA=<mana or Ferocity before each cast> (default: full). An allied LeeSin stands behind the champion.
+    // TRACE150_SLOTS=<slots, e.g. 02> (default 0123), TRACE150_PRE=<slot cast once first>, TRACE150_SKIN=<n>, TRACE150_RANK=<rank of the slots, default 1; 5 = level 18, the ultimate at 3>, TRACE150_MANA=<mana or Ferocity before each cast> (default: full). An allied LeeSin stands behind the champion.
     // Attacks, then each slot cast twice (cooldown and mana refilled) on the first target it accepts among Annie, the ally and itself,
     // then each slot cast on the champion itself, then attacks again.
     private static double Wait150 => double.TryParse(Environment.GetEnvironmentVariable("TRACE150_WAIT"), System.Globalization.NumberStyles.Float,
@@ -25,13 +25,27 @@ public static partial class ChampionLiveRegressionChecks
         hero.SkinId = TraceSkin150;
         // Ranks are spent through the spellbook, as a player does, so CharOnLevelUpSpell runs (Vayne's Silver Bolts buff is added there);
         // the test match hands out rank 1 directly.
-        hero.Level = Math.Max(hero.Level, 6);
+        var rank = int.TryParse(Environment.GetEnvironmentVariable("TRACE150_RANK"), out var r) ? r : 1;
+        hero.Level = Math.Max(hero.Level, rank > 1 ? 18 : 6);
         for (var slot = 0; slot < 4; slot++)
         {
-            hero.SpellRanks[slot] = 0; hero.SkillPoints = Math.Max(hero.SkillPoints, 1);
-            match.Runtime.Spells.RankUp(hero, slot);
+            hero.SpellRanks[slot] = 0;
+            for (var step = 0; step < rank; step++)
+            {
+                hero.SkillPoints = Math.Max(hero.SkillPoints, 1);
+                match.Runtime.Spells.RankUp(hero, slot);
+            }
         }
         for (var slot = 0; slot < 4; slot++) hero.SpellRanks[slot] = Math.Max(1, hero.SpellRanks[slot]);
+        // TRACE150_AT=<x,z>: the champion stands there, and comes back before each cast (near the start point a push ends at the walls).
+        // TRACE150_ROUNDS=<casts of each slot, default 2>.
+        var fixedPlace = Environment.GetEnvironmentVariable("TRACE150_AT")?.Split(',').Length == 2;
+        if (fixedPlace)
+        {
+            var at = Environment.GetEnvironmentVariable("TRACE150_AT")!.Split(',');
+            hero.Position = new Position2(double.Parse(at[0], System.Globalization.CultureInfo.InvariantCulture), double.Parse(at[1], System.Globalization.CultureInfo.InvariantCulture));
+        }
+        var rounds = int.TryParse(Environment.GetEnvironmentVariable("TRACE150_ROUNDS"), out var n) ? n : 2;
         match.Runtime.Tick(0.2); match.Clear();
         // Who is who for spellcompare.py (a trace starts after CreateHero).
         // The ranks are set, not learned: run the character script's level-up hook too (Miss Fortune's Impure Shots passive and other
@@ -41,8 +55,10 @@ public static partial class ChampionLiveRegressionChecks
         match.Runtime.Tick(0.1); match.Clear();
         File.AppendAllText(Path.Combine(Path.GetTempPath(), "trace150.wire"),
             $"#hero {hero.NetId} {champion} order {hero.SkinId}\n#hero {annie.NetId} Annie chaos\n#hero {ally.NetId} LeeSin order\n");
+        var start = hero.Position;
         void Place()
         {
+            if (fixedPlace) hero.Position = start;
             annie.Health = annie.MaxHealth; ally.Health = ally.MaxHealth;
             annie.Position = new Position2(hero.Position.X + gap, hero.Position.Z);
             ally.Position = new Position2(hero.Position.X - 200.0, hero.Position.Z + 100.0);
@@ -65,6 +81,14 @@ public static partial class ChampionLiveRegressionChecks
                 annie.Position = new Position2(hero.Position.X + 100.0, hero.Position.Z);
                 match.Runtime.Tick(0.1); match.Runtime.Delivery.Flush(); Trace150(match);
                 if (Allowed(slot, annie)) target = annie;
+                else
+                {
+                    // Annie can stand in a bush the champion has walked up to (Skarner's, Garen's or Akali's ultimate was never cast): both go back to the start.
+                    hero.Position = start;
+                    annie.Position = new Position2(start.X + gap, start.Z);
+                    match.Runtime.Tick(0.1); match.Runtime.Delivery.Flush(); Trace150(match);
+                    if (Allowed(slot, annie)) target = annie;
+                }
             }
             if (target is null)
             {
@@ -84,7 +108,7 @@ public static partial class ChampionLiveRegressionChecks
         }
         Attack150(match, 0, annie); Run150(match, 3.0, champion + " attacks");
         foreach (var slot in slots)
-            for (var round = 1; round <= 2; round++)
+            for (var round = 1; round <= rounds; round++)
             {
                 Place(); Refill();
                 Try(slot, annie, ally, hero); Run150(match, Wait150, $"{champion} slot {slot} ({round})");

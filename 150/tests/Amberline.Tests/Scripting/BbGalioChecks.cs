@@ -114,6 +114,41 @@ public static class BbGalioChecks
     // Bulwark (W): armor and magic resist on an ally, a heal of Galio on each hit that falls by a fifth
     // ------------------------------------------------------------------------------------------------------------
 
+    /// <summary>
+    /// 1.0.0.150: Riot's servers renewed an overlapping, exclusive buff the same caster's script put again (Heimerdinger's frost turret 65 re-adds of 65,
+    /// Olaf's axe 108 of 108, Cripple 41 of 41 in the 150/151 replays): one instance, one count, a new timer; and only by the count packet, since the
+    /// replace is for BUFF_REPLACE_EXISTING.
+    /// </summary>
+    [Check("scripting.150-exclusive-overlap-of-one-caster-renews-instead-of-stacking")]
+    public static void ExclusiveOverlapRenews()
+    {
+        using var match = Arena();
+        var at = match.Foe.Position;
+        TestAssert.True(match.Cast(0, at: at), "Resolute Smite is cast");
+        match.Advance(1.2);
+        var slow = Buff(match.Foe, "GalioResoluteSmite")!;
+        var speed = match.Foe.Speed;
+        match.Refill();
+        match.Foe.Position = at;
+        TestAssert.True(match.Cast(0, at: at), "a second Resolute Smite lands before the first slow ends");
+        match.Advance(1.2);
+        var held = match.Foe.Buffs.Where(buff => buff.Name == "GalioResoluteSmite").ToArray();
+        TestAssert.Equal(1, held.Length, "one instance of the slow");
+        TestAssert.Equal(1, held[0].Stacks, "one stack");
+        TestAssert.True(ReferenceEquals(slow, held[0]), "the live one was renewed");
+        TestAssert.Near(speed, match.Foe.Speed, 1e-6, "the slow does not add up");
+        match.Advance(1.1);
+        TestAssert.True(Buff(match.Foe, "GalioResoluteSmite") is not null, "the timer restarted with the second hit");
+        match.Advance(1.6);
+        TestAssert.True(Buff(match.Foe, "GalioResoluteSmite") is null, "and it ends 2.5 seconds after it");
+
+        TestAssert.True(BbBuffRuntime.RenewalByCount150("GalioResoluteSmite", BbBuffAddType.BUFF_STACKS_AND_OVERLAPS), "an overlap renews by the count packet");
+        TestAssert.True(BbBuffRuntime.RenewalByCount150("Tailwind", BbBuffAddType.BUFF_RENEW_EXISTING), "a renewing add by the count packet");
+        TestAssert.False(BbBuffRuntime.RenewalByCount150("Sheen", BbBuffAddType.BUFF_REPLACE_EXISTING), "a replacing add by the replace");
+        TestAssert.True(BbBuffRuntime.RenewalByCount150("WillRevive", BbBuffAddType.BUFF_REPLACE_EXISTING), "WillRevive by the count packet at Riot");
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed");
+    }
+
     [Check("scripting.bb-galio-bulwark-shields-an-ally-and-heals-galio-on-each-hit")]
     public static void BulwarkShieldsAnAllyAndHealsGalio()
     {
@@ -218,10 +253,10 @@ public static class BbGalioChecks
         // attacks and procs once the taunt holds her. The burst is 220 plus 0.6 of the 15 ability power, times 1 + 0.05 x hits (the engine multiplies the whole
         // sum by PercentOfAttack). The channel's success stop adds one magic point of damage to each unit in its area.
         match.Advance(2.5);
-        var taken = HitsOn(match, "Galio").Count(hit => hit.At >= start && hit.At < start + 2.0);
         var burst = HitsOn(match, "Foe").Where(hit => hit.Raw > 10.0).ToArray();
-        TestAssert.True(taken >= 3, "the three hits on Galio are counted");
         TestAssert.Equal(1, burst.Length, "the burst hits the foe once");
+        var taken = HitsOn(match, "Galio").Count(hit => hit.At >= start && hit.At <= burst[0].At);
+        TestAssert.True(taken >= 3, "the three hits on Galio are counted");
         TestAssert.Near(Mitigated((220.0 + 0.6 * 15.0) * (1.0 + 0.05 * Math.Min(taken, 8)), foe.SpellBlock), burst[0].Dealt, 0.6,
             "220 plus 0.6 ability power, times 1 plus five percent per hit taken");
         TestAssert.True(Buff(match.Hero, "GalioIdolOfDurand") is null, "the channel is over");
@@ -255,6 +290,28 @@ public static class BbGalioChecks
     /// 1.0.0.150: GalioBulwark.inibin carries <c>SpellData*DoesntBreakChannels</c>, so Bulwark cast during Idol of Durand leaves the channel
     /// running (SpellSystem.KeepsChannel). Resolute Smite has no such flag and still cuts it.
     /// </summary>
+    // Riot's 1.0.0.150 and 151 replays, from the cast answer: Galio's R (0.25 s windup, 2.0 s channel) ends 2.24 to 2.29 s after it (14 of 15), Recall's
+    // cast frame (0.5 s) comes 0.48 to 0.54 s after it (2 603). The answer leaves with the step after the press, so the windup counts from there.
+    [Check("spells.150-windup-counts-from-its-cast-packet")]
+    public static void WindupCountsFromItsCastPacket()
+    {
+        using var match = Arena(rank: 1);
+        match.Advance(0.5);
+        TestAssert.True(match.Cast(3), "Idol of Durand is accepted on himself");
+        var opened = 0;
+        var ended = 0;
+        for (var step = 1; step <= 90 && ended == 0; step++)
+        {
+            match.Advance(Step);
+            var channels = match.Module.Channels!.Of(match.Hero) is not null;
+            if (channels && opened == 0) opened = step;
+            if (!channels && opened != 0) ended = step;
+        }
+        // The packet leaves with step 1: 0.25 s after it is step 9 (8.5), 2.25 s after it step 69 (68.5).
+        TestAssert.Equal(9, opened, "the channel opens at the first step 0.25 s after the packet");
+        TestAssert.Equal(69, ended, "and ends at the first step 2.25 s after the packet");
+    }
+
     [Check("scripting.150-galio-bulwark-does-not-break-idol-of-durand")]
     public static void BulwarkKeepsTheIdolChannel()
     {

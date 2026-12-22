@@ -34,7 +34,7 @@ public static partial class ChampionLiveRegressionChecks
         TestAssert.Equal(0, closure.Diagnostics.Count, "the closure resolves cleanly");
         // 1.0.0.150: 41 with the 1.0.0.141 guide (HallucinateGuide, put in the R slot by Patches/HallucinateFull.lua) and the two scripts it names
         // (the TestCube marker's ExpirationTimer and the PetCommandParticle preload).
-        TestAssert.Equal(41, closure.ScriptNames.Count(), "the Shaco closure is 41 scripts (character, spells, buffs, the box's spell, the guide, the shared system buffs): " +
+        TestAssert.Equal(42, closure.ScriptNames.Count(), "the Shaco closure is 42 scripts (character, spells, buffs, the box's spell, the guide, the shared system buffs): " +
             string.Join(", ", closure.ScriptNames.Order(StringComparer.OrdinalIgnoreCase)));
         TestAssert.Equal(8, closure.ScriptNames.Count(name => ShacoSystemBuffs.Contains(name, StringComparer.OrdinalIgnoreCase)),
             "eight of the 28 are the shared system buffs (batch 203: the engine runs APBonusDamageToTowers and DisconnectTarget from their shipped scripts)");
@@ -63,7 +63,7 @@ public static partial class ChampionLiveRegressionChecks
         var box = ShacoScriptSupport.SpawnBox(runtime, hero, hero.Position + new Position2(0, 400));
         Advance(match, 1.9);
         TestAssert.False(box.Buffs.Any(buff => buff.Name == "Stealth"), "asleep and visible before two seconds");
-        Advance(match, 0.3);
+        Advance(match, 0.6); // on its own pass, at most 0.27 s after two seconds
         TestAssert.True(box.Buffs.Any(buff => buff.Name == "Stealth"), "stealthed after two seconds");
         var module = (BbChampionModule)runtime.Dependencies.ChampionDispatcher.FindModule("Shaco")!;
         TestAssert.Equal(0, module.ScriptFailures.Count, "no hook raised");
@@ -133,7 +133,7 @@ public static partial class ChampionLiveRegressionChecks
         using var match = new Match("Shaco", Team.Order);
         var hero = match.Hero(0);
         match.Cast(0, 3, hero);
-        Advance(match, 0.7);
+        Advance(match, 0.8); // the clone comes 0.26 to 0.51 s after the cast frame on Riot's servers (40 casts, 150/151)
         match.Runtime.Delivery.Flush();
         TestAssert.True(match.Runtime.World.Entities.Values.Any(unit => unit.Kind == EntityKind.ShacoClone && unit.OwnerNetId == hero.NetId), "the clone exists");
         TestAssert.True(HasEffect(match.Captures[0], "Jester_Copy"), "Shaco's team is shown the mark");

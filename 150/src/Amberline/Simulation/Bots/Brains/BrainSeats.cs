@@ -40,9 +40,7 @@ public sealed class BrainSeats
     /// NOT RETAIL (Amber Classic): a brain's team chat line, sent as the seat's own (channel 5, team); none: the brains stay silent.
     /// </summary>
     public Action<SessionParticipant, string, bool>? Say { get; init; }
-    private readonly Dictionary<(Team, string), double> _teamSaid = new();
-    private readonly Dictionary<Team, double> _teamLine = new();
-    private const double TeamLineGap = 10.0;
+    private readonly Dictionary<Team, TeamVoice> _voices = new();
     // Amber Classic (owner, 17 December 2026: the bots taunt a little in /all when they kill a person, and thank a "gj" / "gg"): lines due
     // later (a second or three, as a player types), the persons alive last step, each seat's kills last step.
     private readonly List<(Seat Seat, string Text, bool All, double Due)> _replies = new();
@@ -54,17 +52,6 @@ public sealed class BrainSeats
         @"(^|[^a-z])(gj|gg|wp|ggwp|nice|good game|well played|bien jou[eé]|bj)([^a-z]|$)",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
     // Owner, 17 December 2026: "an option to cancel a gank, tell him to go back to the jungle".
-    /// <summary>Amber Classic (owner, 18 December 2026: "listen to the people"): orders in team chat.</summary>
-    private static readonly System.Text.RegularExpressions.Regex DragonAsk = new(@"(^|[^a-z])(drag|dragon|drake)([^a-z]|$)",
-        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-    private static readonly System.Text.RegularExpressions.Regex BaronAsk = new(@"(^|[^a-z])(baron|nash|nashor)([^a-z]|$)",
-        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-    private static readonly System.Text.RegularExpressions.Regex GroupAsk = new(@"(^|[^a-z])(group|grp|regroup|regroupe|push|rassemble|go)([^a-z]|$)",
-        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-    private static readonly System.Text.RegularExpressions.Regex DefendAsk = new(@"(^|[^a-z])(def|defend|defense|défense|défend)([^a-z]|$)",
-        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-    private readonly Dictionary<ulong, Position2?> _pings = new();
-
     private static readonly System.Text.RegularExpressions.Regex CancelAsk = new(
         @"(no gank|stop gank|cancel|annule|back to (the )?jungle|go jungle|retourne (en |a la |à la )?jungle|va jungle|farm (ta |your )?jungle)",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
@@ -77,7 +64,7 @@ public sealed class BrainSeats
     /// </summary>
     public void Hear(SessionParticipant from, bool team, string text)
     {
-        if (from.IsBot || string.IsNullOrWhiteSpace(text)) return;
+        if (from.IsBot && !People.Contains(from) || string.IsNullOrWhiteSpace(text)) return;
         var now = _combat.CurrentTime;
         var lower = text.ToLowerInvariant();
         if (team && CancelAsk.IsMatch(lower))
@@ -90,15 +77,28 @@ public sealed class BrainSeats
         {
             var (lane, label) = lower.Contains("top") ? (0, "top") : lower.Contains("mid") ? (1, "mid")
                 : lower.Contains("bot") || lower.Contains("bas") ? (2, "bot") : (-1, "");
-            foreach (var seat in _seats.Values)
-                if (seat.Jungler && seat.Participant.Team == from.Team && seat.Brain is UtilityBrain jungler && from.Hero is { } hero)
-                    jungler.RequestGank(lane, hero.NetId, lane < 0 ? (label.Length > 0 ? label : from.Name) : label, now);
+            var mind = MindedOf(from.Team);
+            var junglers = _seats.Values.Where(seat => seat.Jungler && seat.Participant.Team == from.Team && seat.Brain is UtilityBrain).ToList();
+            // No jungler among the bots, or the lanes are over: whoever can come comes, as for any other call for help.
+            if (mind is not null && (junglers.Count == 0 || !mind.Laning))
+            {
+                if (from.Hero is { } caller) mind.Hear(new Ask(AskKind.Come, caller.NetId, lane, caller.Position));
+                return;
+            }
+            foreach (var seat in junglers)
+                if (from.Hero is { } hero)
+                    ((UtilityBrain)seat.Brain).RequestGank(lane, hero.NetId, lane < 0 ? (label.Length > 0 ? label : from.Name) : label, now);
             return;
         }
-        if (team && Order(lower) is { } order)
+        if (team && AskReader.Read(text) is { } read)
         {
-            foreach (var seat in _seats.Values)
-                if (seat.Participant.Team == from.Team && seat.Brain is UtilityBrain brain) brain.HearOrder(order.Kind, order.Lane, now);
+            if (MindedOf(from.Team) is { } mind)
+            {
+                if (from.Hero is { } hero) mind.Hear(new Ask(read.Kind, hero.NetId, read.Lane, hero.Position));
+            }
+            else if (Order(read) is { } order)
+                foreach (var seat in _seats.Values)
+                    if (seat.Participant.Team == from.Team && seat.Brain is UtilityBrain brain) brain.HearOrder(order.Kind, order.Lane, now);
             return;
         }
         if (!Praise.IsMatch(lower)) return;
@@ -114,30 +114,78 @@ public sealed class BrainSeats
         }
     }
 
-    /// <summary>A team line read as an order: Dragon, Baron, or group / push / defend with a lane (top, mid, bot).</summary>
-    internal static (string Kind, int Lane)? Order(string lower)
+    /// <summary>An ask as an order for bots that play without a team's mind: Dragon, Baron, or a lane to push or hold.</summary>
+    private static (string Kind, int Lane)? Order((AskKind Kind, int Lane) ask) => ask.Kind switch
     {
-        var lane = lower.Contains("top") || lower.Contains("haut") ? 0 : lower.Contains("mid") ? 1
-            : lower.Contains("bot") || lower.Contains("bas") ? 2 : -1;
-        if (DragonAsk.IsMatch(lower)) return ("drag", -1);
-        if (BaronAsk.IsMatch(lower)) return ("baron", -1);
-        if (lane >= 0 && DefendAsk.IsMatch(lower)) return ("def", lane);
-        if (lane >= 0 && GroupAsk.IsMatch(lower)) return ("group", lane);
-        return null;
+        AskKind.Dragon => ("drag", -1),
+        AskKind.Baron => ("baron", -1),
+        AskKind.Defend when ask.Lane >= 0 => ("def", ask.Lane),
+        AskKind.Push when ask.Lane >= 0 => ("group", ask.Lane),
+        _ => null,
+    };
+
+    /// <summary>The mind of a team whose bots play with it; null for the others.</summary>
+    private TeamMind? MindedOf(Team team) =>
+        _seats.Values.Any(seat => seat.Participant.Team == team && !IsPerson(seat) && seat.Brain is UtilityBrain { Tuning.TeamMind: true }) ? MindOf(team) : null;
+
+    private bool IsPerson(Seat seat) => People.Contains(seat.Participant);
+
+    /// <summary>
+    /// A person's map ping (DuelSession.MapPinged), with what it points at and whether it is the fall back one: until 22 December
+    /// 2026 only its place came through, and the two nearest bots ran to where they were told to leave.
+    /// </summary>
+    public void Pinged(SessionParticipant from, Position2 at, uint target, bool danger)
+    {
+        if (from.IsBot && !People.Contains(from) || from.Hero is not { } hero) return;
+        var struck = target == 0 ? null : _world.Get(target);
+        if (MindedOf(from.Team) is { } mind)
+        {
+            var kind = danger ? AskKind.Careful : struck is { Kind: EntityKind.Hero } && struck.Team != from.Team ? AskKind.Focus : AskKind.Come;
+            mind.Hear(new Ask(kind, hero.NetId, -1, struck is null ? at : struck.Position, target, Ping: true));
+            return;
+        }
+        if (danger) return;
+        foreach (var seat in _seats.Values)
+            if (seat.Participant.Team == from.Team && seat.Brain is UtilityBrain brain) brain.HearPing(at, _combat.CurrentTime);
     }
 
-    /// <summary>Amber Classic (owner, 18 December 2026: "when a player pings, the bots follow"): a person's new map ping reaches its team's brains.</summary>
-    private void WatchPings(double now)
+    /// <summary>
+    /// What a team's bots say to it, through its one voice (<see cref="TeamVoice"/>): their answers to a person, their team's plan, and what this
+    /// bot has to tell if it is worth it. A team without a person has nobody to tell.
+    /// </summary>
+    private void Speak(Seat seat, UtilityBrain talker, Entity hero, double now)
     {
-        foreach (var person in People)
+        var team = seat.Participant.Team;
+        if (IsPerson(seat)) return;
+        var people = People.Where(person => person.Team == team && person.Hero is not null).Select(person => person.Hero!).ToList();
+        if (people.Count == 0) return;
+        if (!_voices.TryGetValue(team, out var voice)) _voices[team] = voice = new TeamVoice();
+        var fighting = people.Any(person => person.Alive && _foughtAt.TryGetValue(person.NetId, out var at) && now - at < 4.0);
+        var french = talker.Tuning.Chat.Trim().ToLowerInvariant() switch { "fr" => true, "en" => false, _ => (bool?)null };
+        if (french is null) return;
+        void Out(ulong speaker, string line)
         {
-            var ping = person.LastPing;
-            var known = _pings.TryGetValue(person.PlayerId, out var was);
-            _pings[person.PlayerId] = ping;
-            if (!known || ping is not { } at || was is { } before && before.X == at.X && before.Z == at.Z) continue;
-            foreach (var seat in _seats.Values)
-                if (seat.Participant.Team == person.Team && seat.Brain is UtilityBrain brain) brain.HearPing(at, now);
+            if (!_seats.TryGetValue(speaker, out var by) || by.Participant.Hero is not { } body) return;
+            by.Stats.Note(now, "say: " + line, body);
+            Say?.Invoke(by.Participant, line, false);
         }
+        if (talker.Tuning.TeamMind && _minds.TryGetValue(team, out var mind))
+        {
+            ulong SeatOf(uint id) => _seats.FirstOrDefault(x => x.Value.Participant.Hero?.NetId == id).Key;
+            foreach (var answer in mind.TakeAnswers())
+            {
+                var line = french.Value ? answer.French : answer.English;
+                if (voice.Lets(TeamVoice.Rank.Answer, answer.Key, line, 0, now, fighting)) Out(SeatOf(answer.Speaker), line);
+            }
+            if (mind.Plan(now) is { } plan && (french.Value ? plan.French : plan.English) is var told &&
+                voice.Lets(TeamVoice.Rank.Plan, "plan-" + plan.Key, told, 0, now, fighting)) Out(SeatOf(plan.Speaker), told);
+        }
+        var near = people.Any(person => person.Alive && MinimalBrain.Distance(person.Position, hero.Position) < 2500.0);
+        var me = seat.Participant.PlayerId;
+        for (var index = 0; index < talker.Said.Count; index++)
+            if (voice.Lets(TeamVoice.RankOf(talker.SaidKeys[index], talker.Tuning.TeamMind, near), talker.SaidKeys[index], talker.Said[index], me, now, fighting))
+                Out(me, talker.Said[index]);
+        if (voice.Waiting(now, fighting) is { } kept) Out(kept.Speaker, kept.Text);
     }
 
     private void FlushReplies(double now, bool all)
@@ -190,7 +238,7 @@ public sealed class BrainSeats
 
     /// <summary>The map's brush patches by inner cell (<see cref="BrushPatches"/>), shared by every seat.</summary>
     public IReadOnlyList<IReadOnlyList<Position2>> Brush { get; init; } = [];
-    /// <summary>Amber Classic: whether a point of the map is walkable ground (the navigation grid's movement cells); null = unknown.</summary>
+    /// <summary>Amber Classic: whether a champion can walk to a point of the map (the navigation grid, 65 off the walls); null = unknown.</summary>
     public Func<Position2, bool>? Walkable { get; init; }
 
     /// <summary>
@@ -352,11 +400,15 @@ public sealed class BrainSeats
         return learned;
     }
 
+    /// <summary>When a hero last struck another or was struck by one.</summary>
+    private readonly Dictionary<uint, double> _foughtAt = new();
+
     /// <summary>A bot hero's attack (and the procs at the same instant) on an enemy hero, against what its stats predict.</summary>
     private void OnDamageDealt(Entity source, Entity target, double amount, DamageSourceKind kind, double time)
     {
         WatchHit(source, target, amount, kind, time);
         if (source.Kind != EntityKind.Hero || target.Kind != EntityKind.Hero || source.Team == target.Team) return;
+        _foughtAt[source.NetId] = _foughtAt[target.NetId] = time;
         if (kind is not (DamageSourceKind.Basic or DamageSourceKind.Proc)) return;
         var key = BotMemory.Key(source.ChampionName, source.Inventory.Select(item => item?.ItemId ?? 0));
         if (!_hits.TryGetValue(source.NetId, out var learner) || learner.Key != key) _hits[source.NetId] = learner = new HitLearner { Key = key };
@@ -491,18 +543,46 @@ public sealed class BrainSeats
         _seats.Values.Select(seat => seat.Stats.Row(seat.Participant, seat.LaneId, seat.Jungler,
             seat.Brain is UtilityBrain u ? u.Tuning.Name : seat.Brain.GetType().Name) with { Learned = LearnedOf(seat) }).ToList(),
         People.Where(person => person.Hero is not null).Select(person => new BrainPersonRow(person.Name, person.ChampionName, person.Team.ToString(),
-            person.Hero!.LaneMinionsKilled, person.Hero.NeutralMinionsKilled)).ToList()) { Positions = _positions.ToList() };
+            person.Hero!.LaneMinionsKilled, person.Hero.NeutralMinionsKilled)).ToList()) { Positions = _positions.ToList(), Camps = CampRows() };
+
+    // 1.0.0.150 (owner, 21 December 2026: "the Twisted Treeline junglers struggle, the ARAM bots don't take the heals"): how long each camp
+    // (the health relics are camps too) stood waiting and how often it was taken, sampled with the positions.
+    private readonly Dictionary<int, (bool Up, int Spawned, int Taken, double UpSeconds)> _campTrack = new();
+
+    private void TrackCamps()
+    {
+        if (Jungle is null) return;
+        foreach (var camp in Jungle.Camps.Values)
+        {
+            var up = Jungle.MembersForCamp(camp.Definition.Number).Any(member => member.Entity.Alive);
+            _campTrack.TryGetValue(camp.Definition.Number, out var track);
+            if (up && !track.Up) track.Spawned++;
+            if (!up && track.Up) track.Taken++;
+            if (up) track.UpSeconds += PositionSeconds;
+            track.Up = up;
+            _campTrack[camp.Definition.Number] = track;
+        }
+    }
+
+    private List<BrainCampRow> CampRows() => Jungle is null ? [] : Jungle.Camps.Values
+        .Where(camp => camp.Definition.SpawnPoints.Count > 0 && _campTrack.ContainsKey(camp.Definition.Number))
+        .Select(camp => (camp.Definition, Track: _campTrack[camp.Definition.Number]))
+        .Select(row => new BrainCampRow(row.Definition.Number, string.Join(",", row.Definition.Roster),
+            Math.Round(row.Definition.GroupPosition.X), Math.Round(row.Definition.GroupPosition.Z), row.Definition.RespawnDelay,
+            row.Track.Spawned, row.Track.Taken, row.Track.UpSeconds)).ToList();
 
     // Amber Classic (owner, 18 December 2026: "add a way to see the allies' and enemies' positions in your reports"): every hero of both
     // teams, bots and persons, every 2 s of game time, the last 30 minutes. One line per hero: "Champion|Team|x|z|health %", "dead" in
     // place of the health while dead.
     private readonly List<BrainPositions> _positions = new();
     private double _nextPositions;
+    private const double PositionSeconds = 2.0;
 
     private void TrackPositions(double now)
     {
         if (now < _nextPositions) return;
-        _nextPositions = now + 2.0;
+        _nextPositions = now + PositionSeconds;
+        TrackCamps();
         var heroes = new List<string>();
         foreach (var unit in _world.Entities.Values)
         {
@@ -510,8 +590,15 @@ public sealed class BrainSeats
             var health = unit.Alive ? Math.Round(100.0 * unit.Health / Math.Max(1.0, unit.MaxHealth)).ToString(System.Globalization.CultureInfo.InvariantCulture) : "dead";
             heroes.Add($"{unit.ChampionName}|{unit.Team}|{Math.Round(unit.Position.X)}|{Math.Round(unit.Position.Z)}|{health}");
         }
-        _positions.Add(new BrainPositions(Math.Round(now, 1), heroes));
+        _positions.Add(new BrainPositions(Math.Round(now, 1), heroes) { Points = Map == GameMaps.CrystalScar ? PointsLine() : null });
         if (_positions.Count > 900) _positions.RemoveAt(0);
+    }
+
+    private string PointsLine()
+    {
+        var owners = string.Concat(_world.Entities.Values.Where(unit => unit.Alive && unit.ChampionName == "OdinNeutralGuardian").OrderBy(unit => unit.NetId)
+            .Select(unit => unit.Team switch { Team.Order => 'O', Team.Chaos => 'C', _ => 'n' }));
+        return $"{owners} {_combat.DominionNexusHealth(Team.Order):0}/{_combat.DominionNexusHealth(Team.Chaos):0}";
     }
 
     private void MaybeReport()
@@ -531,6 +618,23 @@ public sealed class BrainSeats
         Reporting?.Invoke(Report(final: false));
     }
 
+    /// <summary>
+    /// NOT RETAIL (server time, 21 December 2026): what a team sees, asked of one unchanged world: the same answers as <c>_sees</c>, with the team's
+    /// sight read once instead of once for each unit a bot looks at (half of a ten-champion match's simulation time). Null asks <c>_sees</c>.
+    /// </summary>
+    public Func<Team, Func<Entity, bool>>? SightNow { get; init; }
+
+    // The sight of each team and its answers so far, dropped at each Tick and after every order a bot gives (the world may have changed).
+    private readonly Dictionary<Team, (Func<Entity, bool> Sees, Dictionary<uint, bool> Answers)> _sightNow = new();
+
+    private bool Sees(SessionParticipant seat, Entity unit)
+    {
+        if (SightNow is null) return _sees(seat, unit);
+        if (!_sightNow.TryGetValue(seat.Team, out var sight)) _sightNow[seat.Team] = sight = (SightNow(seat.Team), new Dictionary<uint, bool>());
+        if (!sight.Answers.TryGetValue(unit.NetId, out var seen)) sight.Answers[unit.NetId] = seen = sight.Sees(unit);
+        return seen;
+    }
+
     /// <summary>One step after the simulation's: the brains due now decide on the same state, then their acts go out in seat order.</summary>
     public void Tick()
     {
@@ -538,9 +642,9 @@ public sealed class BrainSeats
         if (_combat.GameOver) { FlushReplies(_combat.CurrentTime, all: true); return; }
         var now = _combat.CurrentTime;
         WatchKills(now);
-        WatchPings(now);
         TrackPositions(now);
         FlushReplies(now, all: false);
+        _sightNow.Clear();
         foreach (var seat in _seats.Values)
         {
             if (now + 1e-9 < seat.NextDecision || seat.Participant.Hero is not { } hero) continue;
@@ -572,23 +676,9 @@ public sealed class BrainSeats
                             other.LearnSite(camp, until);
             if (seat.Brain is UtilityBrain caster)
                 foreach (var note in caster.SummonerNotes) seat.Stats.Note(now, note.StartsWith("why ", StringComparison.Ordinal) ? note : "summoner: " + note, hero);
-            if (seat.Brain is UtilityBrain talker)
-                for (var index = 0; index < talker.Said.Count; index++)
-                {
-                    var line = talker.Said[index];
-                    // One teammate's call is enough: the same line from the same team waits 20 s.
-                    var key = (seat.Participant.Team, line);
-                    if (_teamSaid.TryGetValue(key, out var said) && now - said < 20.0) continue;
-                    // Amber Classic (owner, 18 December 2026: "only the essentials"; the refusal bench had about two lines a minute a team):
-                    // a team says one line every 10 s at most; answers to a player, focus calls and a defence call are not held back.
-                    var urgent = index < talker.SaidUrgent.Count && talker.SaidUrgent[index];
-                    if (!urgent && _teamLine.TryGetValue(seat.Participant.Team, out var last) && now - last < TeamLineGap) continue;
-                    _teamLine[seat.Participant.Team] = now;
-                    _teamSaid[key] = now;
-                    seat.Stats.Note(now, "say: " + line, hero);
-                    Say?.Invoke(seat.Participant, line, false);
-                }
+            if (seat.Brain is UtilityBrain talker) Speak(seat, talker, hero, now);
             seat.Results.Clear();
+            if (_acts.Count > 0) _sightNow.Clear();
             foreach (var act in _acts)
             {
                 var payload = BrainPackets.Encode(hero.NetId, act, Height);
@@ -644,6 +734,18 @@ public sealed class BrainSeats
         };
     }
 
+    // 1.0.0.150 (owner, 22 December 2026): one mind a team, and the map's walking distances, shared by every seat.
+    private readonly Dictionary<Team, TeamMind> _minds = new();
+    private WalkGrid? _walks;
+    private WalkGrid? Walks => _walks ??= Walkable is { } walkable ? new WalkGrid(walkable) : null;
+
+    private TeamMind MindOf(Team team)
+    {
+        if (!_minds.TryGetValue(team, out var mind)) _minds[team] = mind = new TeamMind(team, Walks,
+            _seats.Values.Where(seat => seat.Participant.Team == team).Select(seat => (seat.Brain as UtilityBrain)?.Tuning).FirstOrDefault(tuning => tuning is not null));
+        return mind;
+    }
+
     // --- the observation (Sundial's GameState::observe), from the seat's team view only ---
 
     internal Observation Observe(Seat seat, Entity hero, double now)
@@ -659,6 +761,8 @@ public sealed class BrainSeats
             Jungler = seat.Jungler,
             Brush = RiftMap(Map) ? Brush : [],
             Walkable = Walkable,
+            Walks = Walks,
+            Mind = MindOf(hero.Team),
         };
         o.Results.AddRange(seat.Results);
         foreach (var projectile in _spells.SharedProjectiles)
@@ -809,7 +913,7 @@ public sealed class BrainSeats
         self.Deaths = seat.Stats.Deaths.Count;
         self.RespawnIn = hero.Alive ? 0.0 : Math.Max(0.0, hero.RespawnAt - _combat.CurrentTime);
         foreach (var person in People) if (person.Team != hero.Team) o.EnemyChampions.Add(person.ChampionName);
-        foreach (var other in _seats.Values) if (other.Participant.Team != hero.Team) o.EnemyChampions.Add(other.Participant.ChampionName);
+        foreach (var other in _seats.Values) if (other.Participant.Team != hero.Team && !People.Contains(other.Participant)) o.EnemyChampions.Add(other.Participant.ChampionName);
         o.Shop = ShopFor?.Invoke(hero);
         self.Casting = SpellWindup.IsWindingUp(hero) || hero.PendingCast is not null;
         self.Channeling = hero.ActiveScriptChannels > 0 || hero.CastChannelEndsIn is > 0.0;
@@ -829,6 +933,9 @@ public sealed class BrainSeats
                     Index = definition.Number, Position = at,
                     Own = MinimalBrain.Distance(at, o.OwnFountain) < MinimalBrain.Distance(at, o.EnemyFountain),
                     RespawnDelay = definition.RespawnDelay,
+                    BackAt = CampBackAt(participant, camp),
+                    Walk = seat.Jungler ? CampWalk(definition.Number, at, hero.Position) : 0.0,
+                    Monsters = MonstersOf(definition),
                     DownUntil = !camp.Active && camp.NextSpawnAt is { } next &&
                         definition.Roster.Any(name => name.Contains("Dragon", StringComparison.OrdinalIgnoreCase) ||
                             name.Contains("Worm", StringComparison.OrdinalIgnoreCase) || name.Contains("Spiderboss", StringComparison.OrdinalIgnoreCase)) ? next : 0.0,
@@ -871,11 +978,17 @@ public sealed class BrainSeats
                                     ally.RoleLane = other.Jungler ? -1 : other.LaneId;
                                     ally.Jungler = other.Jungler;
                                     ally.Kit = other.Kit;
+                                    ally.Task = other.Brain.Task;
                                 }
                         o.Allies.Add(ally);
                     }
-                    else if (!unit.Alive) { o.EnemiesDead++; o.DeadEnemies.Add(unit.NetId); }
-                    else if (_sees(participant, unit))
+                    else if (!unit.Alive)
+                    {
+                        o.EnemiesDead++;
+                        o.DeadEnemies.Add(unit.NetId);
+                        o.EnemyRespawns[unit.NetId] = Math.Max(0.0, unit.RespawnAt - now);
+                    }
+                    else if (Sees(participant, unit))
                     {
                         var sighted = View(hero, unit, visible: true);
                         sighted.FlashDown = FlashSeen(hero.Team, unit, o.Time);
@@ -884,28 +997,30 @@ public sealed class BrainSeats
                     break;
                 case EntityKind.Minion when unit.Alive && unit.MinionLane is not null:
                     if (unit.Team == hero.Team) o.Minions.Add(View(hero, unit, visible: true));
-                    else if (_sees(participant, unit)) o.Minions.Add(View(hero, unit, visible: true));
+                    else if (Sees(participant, unit)) o.Minions.Add(View(hero, unit, visible: true));
+                    break;
+                // A health relic: the Crystal Scar's, and ARAM's on Map3 (Amber Classic, the same OdinShieldRelic character). 1.0.0.150: before
+                // the camps' monsters, because ARAM's relics are camps of the map's neutral script (EntityKind.Neutral): filed with the
+                // monsters, no ARAM bot ever went for one (owner, 21 December 2026).
+                case EntityKind.Minion or EntityKind.Monster or EntityKind.Neutral when unit.Alive && Map is GameMaps.CrystalScar or GameMaps.Tutorial &&
+                                            unit.Buffs.Any(buff => buff.Name == "OdinShieldRelicAura"):
+                    if (Sees(participant, unit)) o.Relics.Add(View(hero, unit, visible: true));
                     break;
                 // The jungle's camps spawn their monsters as EntityKind.Neutral (JungleScheduler); a script's monster is EntityKind.Monster.
                 case EntityKind.Monster or EntityKind.Neutral when unit.Alive && Jungle is not null && Jungle.TryGetMember(unit.NetId, out var member):
-                    if (_sees(participant, unit))
+                    if (Sees(participant, unit))
                     {
                         var monster = View(hero, unit, visible: true);
                         monster.Lane = member.CampId;
                         o.Monsters.Add(monster);
                     }
                     break;
-                // A health relic: the Crystal Scar's, and ARAM's on Map3 (Amber Classic, the same OdinShieldRelic character).
-                case EntityKind.Minion or EntityKind.Monster when unit.Alive && Map is GameMaps.CrystalScar or GameMaps.Tutorial &&
-                                            unit.Buffs.Any(buff => buff.Name == "OdinShieldRelicAura") && _sees(participant, unit):
-                    o.Relics.Add(View(hero, unit, visible: true));
-                    break;
                 case EntityKind.Ward when unit.Alive && unit.Team == hero.Team:
                     o.Wards.Add(new Position2(unit.Position.X, unit.Position.Z));
                     break;
                 case EntityKind.Turret or EntityKind.Inhibitor or EntityKind.Nexus:
                     // Structures always appear, as the client draws them in fog; an enemy one's live values only while seen.
-                    var seen = unit.Team == hero.Team || _sees(participant, unit);
+                    var seen = unit.Team == hero.Team || Sees(participant, unit);
                     o.Structures.Add(View(hero, unit, seen));
                     break;
             }
@@ -933,10 +1048,19 @@ public sealed class BrainSeats
                     MaxHealth = guard.MaxHealth, HealthAtAttack = guard.Health, Targetable = false, RoleLane = -1,
                     Garrisoned = guard.Buffs.Any(b => b.Name == "SummonerOdinGarrison"),
                     GarrisonDebuffed = guard.Buffs.Any(b => b.Name == "SummonerOdinGarrisonDebuff"),
+                    Meter = guard.MaxMana <= 0.0 ? 0.0 : guard.Team switch
+                    {
+                        Team.Order => 100.0 * guard.Mana / guard.MaxMana,
+                        Team.Chaos => -100.0 * guard.Mana / guard.MaxMana,
+                        _ => 200.0 * (guard.Mana / guard.MaxMana - 0.5),
+                    },
+                    Quest = guard.Buffs.Any(b => b.Name == "OdinQuestIndicator"),
                 };
                 o.Points.Add(point);
                 if (guard.Team != hero.Team && guard.Team != Team.Neutral) o.Structures.Add(point);
             }
+            o.OwnNexus = _combat.DominionNexusHealth(hero.Team);
+            o.EnemyNexus = _combat.DominionNexusHealth(hero.Team == Team.Order ? Team.Chaos : Team.Order);
             foreach (var e in o.Enemies)
                 if (_world.Get(e.Id) is { } enemy && _spells.CaptureChannelTarget(enemy) is { } channeled) e.Capturing = channeled.NetId;
             // Amber Classic (owner, 18 December 2026: "one bot captures while the other defends it"): its teammates' channels too.
@@ -979,7 +1103,7 @@ public sealed class BrainSeats
         }
         // The last-hit forecast needs the attackers, so it runs once every unit is in.
         foreach (var minion in o.Minions)
-            if (minion.Team != hero.Team) minion.HealthAtAttack = HealthAtAttack(hero, minion);
+            if (minion.Team != hero.Team) ForecastHits(hero, minion);
         return o;
     }
 
@@ -1001,6 +1125,95 @@ public sealed class BrainSeats
         return null;
     }
 
+    // 1.0.0.150 (owner, 21 December 2026): what a player knows of the camps: when a team last saw one of a camp's monsters alive, and the
+    // statistics of the monsters that last came up there.
+    private readonly Dictionary<(Team Team, int Camp), double> _campSeen = new();
+    private readonly Dictionary<int, (uint First, CampMonster[] Rows)> _campMonsters = new();
+
+    /// <summary>When a camp comes back, for the team that had one of its monsters in sight as the last one fell; 0 when it is up or the team
+    /// did not see it fall.</summary>
+    private double CampBackAt(SessionParticipant participant, Amberline.Simulation.Neutral.NeutralCampState camp)
+    {
+        var now = _combat.CurrentTime;
+        var key = (participant.Team, camp.Definition.Number);
+        var living = Jungle!.MembersForCamp(camp.Definition.Number).Where(member => member.Entity.Alive).ToList();
+        if (living.Count > 0)
+        {
+            if (living.Any(member => Sees(participant, member.Entity))) _campSeen[key] = now;
+            if (!_campMonsters.TryGetValue(camp.Definition.Number, out var known) || known.First != camp.MemberNetIds[0])
+                _campMonsters[camp.Definition.Number] = (camp.MemberNetIds[0], living.Select(member => new CampMonster(member.Entity.MaxHealth,
+                    member.Entity.AttackDamage, member.Entity.Armor, member.Stats.AttackPeriod > 0.0 ? 1.0 / member.Stats.AttackPeriod : 0.6)).ToArray());
+            return 0.0;
+        }
+        if (camp.Active || camp.NextSpawnAt is not { } next || !_campSeen.TryGetValue(key, out var seen)) return 0.0;
+        // Seen within two decisions of its fall.
+        return next - camp.Definition.RespawnDelay - seen <= CampSeenLate ? next : 0.0;
+    }
+
+    private const double CampSeenLate = 1.0;
+
+    /// <summary>The camp's monsters as they last came up; before the first time, their character records'.</summary>
+    private CampMonster[] MonstersOf(Amberline.Simulation.Neutral.CampDefinition camp)
+    {
+        if (_campMonsters.TryGetValue(camp.Number, out var known)) return known.Rows;
+        var rows = camp.Roster.Select(name => Amberline.Simulation.Neutral.NeutralStatsCalculator.Calculate(Amberline.Data.GameData.Default, name))
+            .Select(stats => new CampMonster(stats.Hp, stats.AttackDamage, stats.Armor, 1.0 / stats.AttackPeriod)).ToArray();
+        _campMonsters[camp.Number] = (0, rows);
+        return rows;
+    }
+
+    // 1.0.0.150 (owner, 21 December 2026: "use the grid for the bots"): the walk to each camp from anywhere, over the server's navigation
+    // grid (the client's own file): one distance field a camp, worked out once, on cells of 100.
+    private readonly Dictionary<int, float[]> _campFields = new();
+    private const double FieldCell = 100.0, FieldFrom = -500.0;
+    private const int FieldSide = 170;
+
+    internal double CampWalk(int camp, Position2 at, Position2 from)
+    {
+        if (Walkable is null) return 0.0;
+        if (!_campFields.TryGetValue(camp, out var field)) _campFields[camp] = field = WalkField(at, Walkable);
+        var cell = FieldIndex(from);
+        var best = float.MaxValue;
+        // A hero by a wall may stand in a cell whose middle is not walkable: its neighbours count too.
+        for (var dj = -1; dj <= 1; dj++)
+            for (var di = -1; di <= 1; di++)
+            {
+                var (i, j) = (cell % FieldSide + di, cell / FieldSide + dj);
+                if (i >= 0 && j >= 0 && i < FieldSide && j < FieldSide && field[j * FieldSide + i] is var walk && walk < float.MaxValue)
+                    best = Math.Min(best, walk + (di == 0 && dj == 0 ? 0f : (float)FieldCell));
+            }
+        return best < float.MaxValue ? Math.Max(best, MinimalBrain.Distance(from, at)) : 0.0;
+    }
+
+    private static int FieldIndex(Position2 p) =>
+        Math.Clamp((int)((p.Z - FieldFrom) / FieldCell), 0, FieldSide - 1) * FieldSide + Math.Clamp((int)((p.X - FieldFrom) / FieldCell), 0, FieldSide - 1);
+
+    private static float[] WalkField(Position2 to, Func<Position2, bool> walkable)
+    {
+        var field = new float[FieldSide * FieldSide];
+        Array.Fill(field, float.MaxValue);
+        var open = new PriorityQueue<int, float>();
+        var start = FieldIndex(to);
+        field[start] = 0f;
+        open.Enqueue(start, 0f);
+        while (open.TryDequeue(out var c, out var cost))
+        {
+            if (cost > field[c]) continue;
+            for (var dj = -1; dj <= 1; dj++)
+                for (var di = -1; di <= 1; di++)
+                {
+                    var (i, j) = (c % FieldSide + di, c / FieldSide + dj);
+                    if ((di == 0 && dj == 0) || i < 0 || j < 0 || i >= FieldSide || j >= FieldSide) continue;
+                    var next = cost + (float)FieldCell * (di != 0 && dj != 0 ? 1.4142f : 1f);
+                    var n = j * FieldSide + i;
+                    if (next >= field[n] || !walkable(new Position2(FieldFrom + (i + 0.5) * FieldCell, FieldFrom + (j + 0.5) * FieldCell))) continue;
+                    field[n] = next;
+                    open.Enqueue(n, next);
+                }
+        }
+        return field;
+    }
+
     private UnitView View(Entity observer, Entity unit, bool visible)
     {
         var view = new UnitView
@@ -1020,7 +1233,7 @@ public sealed class BrainSeats
             Dead = !unit.Alive,
             Lane = unit.MinionLane switch { "L" => 0, "C" => 1, "R" => 2, _ => -1 },
             Position = unit.Position,
-            Radius = unit.CombatRadius,
+            Radius = HitRadius.Of(unit),
             Class = unit.Kind == EntityKind.Hero ? BrainBuilds.ClassOf(unit.ChampionName) : null,
             Champion = unit.Kind == EntityKind.Hero ? unit.ChampionName : null,
             RoleLane = unit.Kind == EntityKind.Hero ? BotController.RoleLaneIndex(unit.ChampionName)
@@ -1033,6 +1246,7 @@ public sealed class BrainSeats
             view.MaxHealth = unit.MaxHealth;
             view.Health = unit.MaxHealth;
             view.Armor = unit.Armor;
+            view.Shrine = unit.Kind == EntityKind.Turret && TurretRules.IsShrineTurret(unit);
         }
         if (!visible)
         {
@@ -1041,7 +1255,11 @@ public sealed class BrainSeats
             view.HealthAtAttack = view.Health;
             return view;
         }
-        view.Targetable = unit.Alive && _combat.IsTargetable(unit, observer);
+        // 1.0.0.150 (22 December 2026): an invulnerable champion can be struck for nothing (Kayle's Intervention, as on Riot's server); its aura
+        // is there for all to see, so a bot spends nothing on it and turns to someone else until it ends.
+        view.Targetable = unit.Alive && _combat.IsTargetable(unit, observer) &&
+            !(unit.Kind == EntityKind.Hero && unit.Team != observer.Team &&
+              unit.AnyBuffOrStatus(buff => buff.Type == BuffType.Invulnerability || buff.Payload.Invulnerable));
         view.Health = unit.Health;
         view.MaxHealth = unit.MaxHealth;
         view.HealthAtAttack = unit.Health;
@@ -1050,6 +1268,7 @@ public sealed class BrainSeats
         view.Level = unit.Level;
         view.AttackRange = unit.AttackRange;
         view.AttackDamage = unit.AttackDamage;
+        if (!unit.Alive && unit.Kind == EntityKind.Hero && unit.Team == observer.Team) view.BackIn = Math.Max(0.0, unit.RespawnAt - _combat.CurrentTime);
         view.AttackPeriod = unit.AttackPeriod;
         view.CritChance = unit.CritChance;
         view.CritMultiplier = unit.CritMultiplier;
@@ -1086,18 +1305,26 @@ public sealed class BrainSeats
         return view;
     }
 
+    /// <summary>How far ahead the last-hit forecast looks, and the hand's delay between seeing the moment and clicking it.</summary>
+    private const double ForecastSeconds = 4.0, ClickDelay = 0.06, ForecastReach = 2000.0;
+
     /// <summary>
     /// Reconstruction (Sundial's Combat::health_at_attack, server.bot.utility.last-hits): the minion's health when a basic attack the
-    /// bot orders now would land: its wind-up and, for a ranged hero, the missile's flight; less one swing of every unit attacking
-    /// it whose next swing falls within that time. An estimate from what the bot's client shows (who attacks whom), not the
-    /// server's pending hits.
+    /// bot orders now would land, and the hits it will take in the next seconds. An estimate from what the bot's client shows (who attacks
+    /// whom, the shots in the air), not the server's rolls.
+    /// <para>1.0.0.150 (owner, 21 December 2026): a swing counted as soon as its wind-up could start in time, so the forecast fell too low, went
+    /// back up when the swing had not landed, and the bot struck a minion one hit too early. Each hit now counts when it lands.</para>
     /// </summary>
-    private double HealthAtAttack(Entity hero, UnitView minion)
+    private void ForecastHits(Entity hero, UnitView minion)
     {
+        minion.HealthAtAttack = minion.Health;
+        minion.Incoming.Clear();
         var distance = MinimalBrain.Distance(hero.Position, minion.Position);
-        var flight = hero.AttackRange > 300.0 && hero.MissileSpeed > 0.0 ? distance / hero.MissileSpeed : 0.0;
-        var lands = Math.Max(0.1, hero.AttackWindup) + flight;
-        var health = minion.Health;
+        if (distance > ForecastReach) return;
+        var reach = hero.AttackRange + hero.Radius + minion.Radius;
+        var flight = hero.AttackRange > 300.0 && hero.MissileSpeed > 0.0 ? Math.Min(distance, reach) / hero.MissileSpeed : 0.0;
+        var walk = Math.Max(0.0, distance - reach) / Math.Max(1.0, hero.Speed);
+        minion.LandsIn = ClickDelay + walk + Math.Max(0.1, hero.AttackWindup) + flight;
         double Taken(double damage, DamageType type) => type switch
         {
             DamageType.Physical => damage * 100.0 / (100.0 + Math.Max(0.0, minion.Armor)),
@@ -1107,27 +1334,27 @@ public sealed class BrainSeats
         // Amber Classic (owner, 17 December 2026: the bots "miss their last hits"): the hits already on their way count first, each when
         // it lands (the rest of its wind-up, then its shot's flight); before, a caster minion's shot in the air was not counted, so the bot
         // swung at a minion that died before its hit arrived.
-        var queued = new HashSet<uint>();
         foreach (var hit in _combat.PendingHitsOn(minion.Id))
         {
-            if (hit.SourceNetId == hero.NetId) continue;
-            queued.Add(hit.SourceNetId);
-            var arrives = Math.Max(0.0, hit.WindupRemaining) +
-                (hit.MissileSpeed > 0.0 ? MinimalBrain.Distance(hit.ProjectilePosition, minion.Position) / hit.MissileSpeed : 0.0);
-            if (arrives <= lands) health -= Taken(hit.Damage, hit.DamageType);
+            if (hit.SourceNetId == hero.NetId && hit.WindupRemaining > 0.0) continue;
+            minion.Incoming.Add((Math.Max(0.0, hit.WindupRemaining) +
+                (hit.MissileSpeed > 0.0 ? MinimalBrain.Distance(hit.ProjectilePosition, minion.Position) / hit.MissileSpeed : 0.0),
+                Taken(hit.Damage, hit.DamageType)));
         }
-        // Then the next swing of each other attacker that lands in time: its cooldown, its wind-up, its shot's flight.
+        // Then the next swings of each other attacker: its cooldown (which runs from the start of a swing), its wind-up, its shot's flight.
         foreach (var attacker in _world.Entities.Values)
         {
             if (!attacker.Alive || attacker.AttackTarget != minion.Id || ReferenceEquals(attacker, hero) || attacker.Team == minion.Team)
                 continue;
-            var shot = attacker.AttackRange > 300.0 && attacker.MissileSpeed > 0.0
-                ? MinimalBrain.Distance(attacker.Position, minion.Position) / attacker.MissileSpeed : 0.0;
-            var next = Math.Max(0.0, attacker.AttackCooldown) + Math.Max(0.0, attacker.AttackWindup) + shot;
-            if (next <= lands || (!queued.Contains(attacker.NetId) && attacker.AttackCooldown <= lands))
-                health -= attacker.AttackDamage * 100.0 / (100.0 + Math.Max(0.0, minion.Armor));
+            var from = MinimalBrain.Distance(attacker.Position, minion.Position);
+            var shot = attacker.AttackRange > 300.0 && attacker.MissileSpeed > 0.0 ? from / attacker.MissileSpeed : 0.0;
+            var swing = attacker.AttackDamage * 100.0 / (100.0 + Math.Max(0.0, minion.Armor));
+            var period = Math.Max(0.4, attacker.AttackPeriod);
+            for (var at = Math.Max(0.0, attacker.AttackCooldown) + Math.Max(0.0, attacker.AttackWindup) + shot; at <= ForecastSeconds; at += period)
+                minion.Incoming.Add((at, swing));
         }
-        return health;
+        minion.Incoming.Sort(static (a, b) => a.At.CompareTo(b.At));
+        minion.HealthAtAttack = minion.HealthAt(minion.LandsIn);
     }
 
     internal const int HealthPotion = 2003, SightWard = 2044;
@@ -1245,34 +1472,29 @@ public sealed class BrainSeats
     private int LaneOfSideStructure(Entity unit)
     {
         var name = unit.Name ?? "";
-        if (name.Contains("_C", StringComparison.Ordinal)) return -1;
-        // Amber Classic (owner, 18 December 2026: "on the Twisted Treeline the bots mix up TOP and BOT when they call 2 enemies here"):
-        // a Twisted Treeline structure's lane is the lane route it stands on (0 for L, 2 for R, the routes the waves walk), not its map
-        // name's letter, which this port never checked against the map.
-        if (GameMaps.IsTreeline(Map) && _waves is not null && MapDefinitions.Lanes.Contains("L") && MapDefinitions.Lanes.Contains("R"))
+        if (GameMaps.IsTreeline(Map))
         {
-            static double Gap(IReadOnlyList<Position2> route, Position2 at)
-            {
-                var best = double.MaxValue;
-                for (var i = 1; i < route.Count; i++)
-                {
-                    var a = route[i - 1];
-                    var b = route[i];
-                    var dx = b.X - a.X;
-                    var dz = b.Z - a.Z;
-                    var squared = dx * dx + dz * dz;
-                    var t = squared > 0.0 ? Math.Clamp(((at.X - a.X) * dx + (at.Z - a.Z) * dz) / squared, 0.0, 1.0) : 0.0;
-                    var x = at.X - (a.X + t * dx);
-                    var z = at.Z - (a.Z + t * dz);
-                    best = Math.Min(best, x * x + z * z);
-                }
-                return best;
-            }
-            var left = _waves.LaneRoute(Team.Order, "L").ToList();
-            var right = _waves.LaneRoute(Team.Order, "R").ToList();
-            if (left.Count > 1 && right.Count > 1) return Gap(left, unit.Position) <= Gap(right, unit.Position) ? 0 : 2;
+            var routed = _waves is not null && MapDefinitions.Lanes.Contains("L") && MapDefinitions.Lanes.Contains("R");
+            TurretTier? tier = MapDefinitions.TurretTiers.TryGetValue(name, out var known) ? known : null;
+            return LaneOnTreeline(unit.Kind, tier, unit.Position,
+                routed ? _waves!.LaneRoute(Team.Order, "L").ToList() : [], routed ? _waves!.LaneRoute(Team.Order, "R").ToList() : []) ?? LaneOfStructure(unit);
         }
+        if (name.Contains("_C", StringComparison.Ordinal)) return -1;
         return LaneOfStructure(unit);
+    }
+
+    /// <summary>
+    /// A Twisted Treeline structure's lane. Amber Classic (owner, 18 December 2026: "on the Twisted Treeline the bots mix up TOP and BOT when
+    /// they call 2 enemies here"): the lane route it stands on (0 for L, 2 for R, the routes the waves walk), not its map name's letter.
+    /// 1.0.0.150 (22 December 2026): the base, -1, is the nexus, its turret and the fountain. Order's inhibitor turrets are named C_06 and
+    /// C_07 there (Chaos's L_01 and R_01), so by the name's C they counted as the base's, while each nexus had a lane. Null without routes.
+    /// </summary>
+    internal static int? LaneOnTreeline(EntityKind kind, TurretTier? tier, Position2 at, List<Position2> left, List<Position2> right)
+    {
+        if (kind == EntityKind.Nexus || tier is TurretTier.Nexus or TurretTier.Fountain) return -1;
+        if (left.Count < 2 || right.Count < 2) return null;
+        double Gap(List<Position2> route) => MinimalBrain.Distance(at, TeamMind.PointAt(route, TeamMind.Along(route, at)));
+        return Gap(left) <= Gap(right) ? 0 : 2;
     }
 
     /// <summary>
@@ -1543,10 +1765,22 @@ public sealed record BrainReport(int Map, double Time, bool Final, string Tuning
 {
     /// <summary>Amber Classic: every hero's place every 2 s (the last 30 minutes), for the operator's review.</summary>
     public IReadOnlyList<BrainPositions>? Positions { get; init; }
+
+    /// <summary>1.0.0.150: every camp, health relics included: how often it came up, how often it was taken, how long it stood untaken.</summary>
+    public IReadOnlyList<BrainCampRow>? Camps { get; init; }
 }
 
+/// <summary>One camp's game (see <see cref="BrainReport.Camps"/>): its number, its monsters, its spot and its respawn delay.</summary>
+public sealed record BrainCampRow(int Camp, string Monsters, double X, double Z, double RespawnDelay, int Spawned, int Taken, double UpSeconds);
+
 /// <summary>The heroes at one moment: "Champion|Team|x|z|health %" (or "dead").</summary>
-public sealed record BrainPositions(double Time, IReadOnlyList<string> Heroes);
+public sealed record BrainPositions(double Time, IReadOnlyList<string> Heroes)
+{
+    /// <summary>1.0.0.150, the Crystal Scar only: the five points' owners in the guardians' order (O, C, or n for neutral), then both nexuses:
+    /// "OOnCC 480/455".</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Points { get; init; }
+}
 
 /// <summary>A person's creep score, beside the bots' (Amber Classic: to compare the bots' farm with the players').</summary>
 public sealed record BrainPersonRow(string Name, string Champion, string Team, int LaneMinions, int NeutralMinions);

@@ -34,7 +34,9 @@ OnBuffActivateBuildingBlocks = {
   { Function = BBSetStatus, Params = { Status = SetCanCast, TargetVar = "Owner", SrcValue = false } },
   { Function = BBMove, Params = { UnitVar = "Owner", TargetVar = "LandPos", Speed = 1800, Gravity = 5, IdealDistance = 0, MoveBackBy = 50, MovementType = FURTHEST_WITHIN_RANGE, MovementOrdersType = CANCEL_ORDER, MovementOrdersFacing = FACE_MOVEMENT_DIRECTION } },
 }
+-- The bump flash goes with the hop: Riot's server took it down 0.3 to 0.6 s after making it (270 of 271, 1.0.0.150/151 replays).
 OnBuffDeactivateBuildingBlocks = {
+  { Function = BBSpellEffectRemove, Params = { EffectIDVar = "Bump", EffectIDVarTable = "InstanceVars" } },
   { Function = BBSetStatus, Params = { Status = SetCanAttack, TargetVar = "Owner", SrcValue = true } },
   { Function = BBSetStatus, Params = { Status = SetCanMove, TargetVar = "Owner", SrcValue = true } },
   { Function = BBSetStatus, Params = { Status = SetCanCast, TargetVar = "Owner", SrcValue = true } },
@@ -51,14 +53,16 @@ BuffOnMoveEndBuildingBlocks = {
     { Function = BBIf, Params = { Src1Var = "Owner", CompareOp = CO_IS_NOT_DEAD }, SubBlocks = {
       { Function = BBSpellEffectCreate, Params = { EffectName = "darius_axegrab_collision.troy", BindObjectVar = "Owner", TargetObjectVar = "Owner",
           BoneName = "", Flags = 0, FOWTeam = TEAM_UNKNOWN, SpecificTeamOnly = TEAM_UNKNOWN, FOWVisibilityRadius = 0, SendIfOnScreenOrDiscard = true,
-          FollowsGroundTilt = false, FacesTarget = false, UseSpecificUnit = false, SpecificUnitOnlyVar = "Owner" } },
-      -- Distance + the gap between the two bodies: the hop is the literal distance whatever the gap (BBMoveAway tops the gap up).
-      { Function = BBDistanceBetweenObjects, Params = { ObjectVar1 = "Owner", ObjectVar2 = "Attacker", DestVar = "Gap" } },
+          FollowsGroundTilt = false, FacesTarget = false, UseSpecificUnit = false, SpecificUnitOnlyVar = "Owner",
+          EffectIDVar = "Bump", EffectIDVarTable = "InstanceVars" } },
+      -- Distance + the distance of the two centres: the hop is the literal distance (BBMoveAway counts from the centre of AwayFrom).
+      { Function = BBGetUnitPosition, Params = { UnitVar = "Attacker", PositionVar = "AwayPos" } },
+      { Function = BBDistanceBetweenObjectAndPoint, Params = { ObjectVar = "Owner", PointVar = "AwayPos", DestVar = "Centre" } },
       { Function = BBIf, Params = { Src1Var = "Owner", CompareOp = CO_IS_TYPE_HERO }, SubBlocks = {
-        { Function = BBMoveAway, Params = { UnitVar = "Owner", AwayFromVar = "Attacker", Distance = 30, DistanceVar = "Gap", Speed = 80, Gravity = 21, IdealDistance = 0, DistanceInner = 0, MovementType = FURTHEST_WITHIN_RANGE, MovementOrdersType = CANCEL_ORDER, MovementOrdersFacing = KEEP_CURRENT_FACING } },
+        { Function = BBMoveAway, Params = { UnitVar = "Owner", AwayFromVar = "Attacker", Distance = 30, DistanceVar = "Centre", Speed = 80, Gravity = 21, IdealDistance = 0, DistanceInner = 0, MovementType = FURTHEST_WITHIN_RANGE, MovementOrdersType = CANCEL_ORDER, MovementOrdersFacing = KEEP_CURRENT_FACING } },
       } },
       { Function = BBElse, Params = {}, SubBlocks = {
-        { Function = BBMoveAway, Params = { UnitVar = "Owner", AwayFromVar = "Attacker", Distance = 120, DistanceVar = "Gap", Speed = 240, Gravity = 15, IdealDistance = 0, DistanceInner = 0, MovementType = FURTHEST_WITHIN_RANGE, MovementOrdersType = CANCEL_ORDER, MovementOrdersFacing = KEEP_CURRENT_FACING } },
+        { Function = BBMoveAway, Params = { UnitVar = "Owner", AwayFromVar = "Attacker", Distance = 120, DistanceVar = "Centre", Speed = 240, Gravity = 15, IdealDistance = 0, DistanceInner = 0, MovementType = FURTHEST_WITHIN_RANGE, MovementOrdersType = CANCEL_ORDER, MovementOrdersFacing = KEEP_CURRENT_FACING } },
       } },
     } },
     { Function = BBElse, Params = {}, SubBlocks = {

@@ -958,6 +958,12 @@ public sealed class BbChampionModule : IChampionSpellModule
     private static readonly HashSet<string> RiotSendsNoChildCastAnswer = new(StringComparer.OrdinalIgnoreCase)
     {
         "GravesChargeShotShot", "GravesChargeShotXplode", "CannonBarrageBall", "JaxLeapStrikeAttack", "JaxCounterStrikeAttack",
+        // The thorn a Thorn Spitter is born with: a 0x3A alone, 35 plants of 35 (replays of 1.0.0.150-152).
+        "ZyraThornPlantMissileOnSpawn", "ZyraThornPlantMissileSpawnF",
+        // Draven's thrown attack: a 0x1A at its start and, as it leaves, a 0x3A alone (1 327 missiles, no answer; 1.0.0.151 replays).
+        "DravenAttackP_R", "DravenAttackP_L", "DravenAttackP_RC", "DravenAttackP_RQ", "DravenAttackP_LQ",
+        // The maces Mace of Spades throws at the other targets: 972 missiles (0x3A), 0 answers (replays of 1.0.0.151 and 152).
+        "MordekaiserNukeOfTheBeast",
     };
 
     private void CastChild(BbChildCast child)
@@ -997,7 +1003,7 @@ public sealed class BbChampionModule : IChampionSpellModule
             system.Effects.HoldCastHooks(hero, hooksMark);
         }
         // Reconstruction (owner playtest 25 September 2026, #7 and #22): a child cast with a cast time of its own plays its clip (Mystic Shot's,
-        // Spiral Blade's), which outlasts that cast time: the first order after the cast frame stops it (Entity.CastClipActive, SpellSystem.CancelOrder).
+        // Spiral Blade's), which outlasts that cast time: the client ends it (SpellSystem.StopCastGesture).
         // A child that carries the force-casting bit (Yorick's three summons) gets a SpellCaster on the client (its cast routine), which owns the
         // winddown as it does for a slot spell; the children of the playtest (Ezreal, Sivir, Blitzcrank: the script passes ForceCastingOrChannelling false) run
         // at once with no SpellCaster, so the clip is the server's to cut (Reconstruction; the F4 decision of 27 September for Yorick's W is kept).
@@ -1020,10 +1026,16 @@ public sealed class BbChampionModule : IChampionSpellModule
         // extra slot the force-casting bit is also what makes the client build a SpellCaster at all (the client's cast routine).
         // The launch position of the cast packet and the origin of a missile: the caster, or the point the script's OverrideCastPosition names.
         var launchFrom = child.CastPosition ?? hero.Position;
-        // A swing replacement keeps the child's own cast frame (the server lands its effect at CastDelay) but lives for the hero's
-        // attack period, as the 0x0D's SpellCastInfo does (the attack-delay routine). The child's 0.175 s would end the
-        // client's SpellCaster before the swing's own clip and hit at the end of the attack period.
-        var attackTotal = swingReplacement ? Math.Max(hero.AttackPeriod, data.CastDelay) : data.TotalTime;
+        // A swing replacement keeps the child's own times, whatever the hero's attack speed: the 151/152 replays carry the record's cast time and
+        // designer total for every one of them (Three Talon Strike 0.175 / 0.7, 1521 of 1521; Ruthless Predator 0.25 / 1.0, 282 of 282; Garen's Q 0.39 / 1.56,
+        // 324 of 324; Shield of Daybreak 0.25 / 1.56, 230 of 230). It is announced as the hero's own attack (the flag below).
+        // 1.0.0.150: not a replacement cast with ForceCastingOrChannelling (Pick a Card's three PreAttacks): the client builds its SpellCaster for the
+        // 0x04 bit, and Riot's server sent them with that bit alone and the record's own times, 0.125 / 0.5 (557 of 557, 150/151 replays).
+        var announcedAsAttack = swingReplacement && !child.ForceCastingOrChannelling;
+        var total = announcedAsAttack ? Math.Max(data.CastDelay, _data.DesignerTotalTime(data)) : data.TotalTime;
+        // An Instacast replacement names its record's cast time too, though its hit lands with the answer: Trundle's Rabid Bite (TrundleQ) 0.25 / 1.0,
+        // 329 of 329 in the 150 to 152 replays, the damage at the same instant (166 of 167).
+        var announcedCastTime = announcedAsAttack ? data.CastTime : data.CastDelay;
         SpellCastInfo Announce(uint missileId, Position3 at, Position3 end, IReadOnlyList<SpellCastTarget> targets)
         {
             // the reveal routine runs at the cast on the list the packet carries (the instant-cast call site serves the child
@@ -1037,11 +1049,11 @@ public sealed class BbChampionModule : IChampionSpellModule
             // beside LeonaZenithBlade's 12.48 = 13 x 0.96, LuluQMissile 0: 150/151 replays). Ours wrote 0.
             return Channelled(script, new(SpellSystem.ProtocolHash(name), hero.NetId, rank, hero.NetId, missileId, at, end, targets,
                 (float)ChildRecordCooldown(hero, data, rank), 0.0f, extraSlot,
-                ChampionSpellSupport.Raised(Ground(system, launchFrom), child.CastHeight), 1.0f, (float)data.CastDelay, 0.0f, (float)attackTotal, 0.0f)
+                ChampionSpellSupport.Raised(Ground(system, launchFrom), child.CastHeight), 1.0f, (float)announcedCastTime, 0.0f, (float)total, 0.0f)
                 {
                     Flags = (byte)((child.ForceCastingOrChannelling ? ChannellingFlag : (byte)0) |
                                    (child.OverrideCastPosition ? OverrideCastPositionFlag : (byte)0) |
-                                   (swingReplacement ? AutoAttackFlag : (byte)0)),
+                                   (announcedAsAttack ? AutoAttackFlag : (byte)0)),
                 });
         }
 
@@ -1074,6 +1086,8 @@ public sealed class BbChampionModule : IChampionSpellModule
         void SendChildCast(SpellCastInfo cast)
         {
             if (!system.Effects.IsReferenceReady(hero)) return;
+            // A homing child without an answer: no view tracks its missile yet, so the flight's own first 0x41 creates it.
+            if (noAnswer && castType == 1) return;
             if (instantMissile || noAnswer) system.Effects.SendInstantMissileCast(hero, cast);
             else system.Effects.SendCast(hero, cast, missileOnlyForCaster: missileOnlyForCaster);
         }
@@ -1368,6 +1382,15 @@ public sealed class BbChampionModule : IChampionSpellModule
         {
             // 1.0.0.150: no face packet before the cast answer, as CastLocation (Riot's server sent none for the slot spell itself).
             system.Effects.SendCast(hero, castInfo);
+        }
+        // 1.0.0.150: an instacast cone runs its script at the cast like every other instacast. Rumble's Flamespitter: Riot's server added its
+        // buff in the frame of the cast answer, whose windup still reads 0.25 s (156 of 156 casts); ours waited that windup.
+        if (cast.Data.IsInstant)
+        {
+            host.Router.RunSelfExecute(script, hero, slot, rank, cast.ManaCost, aim, aim);
+            foreach (var unit in victims)
+                host.Router.RunTargetExecute(script, hero, slot, rank, cast.ManaCost, aim, aim, unit);
+            return;
         }
         // SelfExecute runs at the cast frame, when the windup ends, before the units of the cone are taken (RunSelfExecute).
         // The units hit are the ones found here, at the start of the cast, wherever they are when the windup ends (Cone.StillHit).

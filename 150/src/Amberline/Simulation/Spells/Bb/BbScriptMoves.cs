@@ -50,9 +50,6 @@ internal sealed class BbScriptMoves
     // One 30 Hz step: how far a trip-sized buff and the move it started may round their ends apart at tick quantisation.
     private const double TripStep = 1.0 / 30.0;
 
-    // Batch 371: how close a repeated update-hook move's endpoint may sit to the running dash's endpoint (wire quantisation is 2 units).
-    private const double RepeatTolerance = 4.0;
-
     /// <summary>Reconstruction: retail's rule for a postponed hero order is not recovered; this is how long it waits for the hero to be able to walk again before it is dropped.</summary>
     private const double ResumeWindow = 5.0;
 
@@ -131,18 +128,13 @@ internal sealed class BbScriptMoves
                 BbSpellHost.Distance(origin, destination) / speed + FollowSafetyStop, unit) == destination))
             destination = stepped;
         var length = BbSpellHost.Distance(origin, destination);
+        // The step off the axis lengthens a sized move of a few units by half: it keeps the time of the requested travel too. Riot's close To the
+        // Skies!, a move of about 5, lands with the long ones (63 landings, 0.39 to 0.53 s after the cast).
+        if (!firstCollision && sizedTravel > 0.0 && length > sizedTravel * 1.05) speed = (float)(speed * length / sizedTravel);
         var (source, effect) = Origin(unit);
-        // Batch 371 (owner finding 107, "Skarner R really stuttery when moving the enemy"): an update hook that repeats a move to the endpoint
-        // the unit is already dashing to continues that dash. SkarnerImpale's BuffOnUpdateActions re-issues BBMove every update (30 Hz) at 2.6 times
-        // the distance, and each re-issue superseded the running dash and sent a new one: 45 dash packets in one 1.5 s impale, the victim restarting
-        // its dash every tick. The endpoint is the caster less the away distance, the same point on every update, so the first dash keeps it and its
-        // trip of 1 / 2.6 s. Once the victim stands on that point, the repeat sends nothing (a zero-length move sends nothing either).
-        // Reconstruction: the retail server's handling of a repeated update-hook BBMove is unrecovered; the dash count is the emulator's rule.
-        if (!firstCollision && _host.HasFrame && _host.Frame.Hook == "BuffOnUpdateActions" &&
-            (unit.ForcedMove is { Completed: false } running
-                ? running.SourceNetId == source && BbSpellHost.Distance(running.Destination, destination) <= RepeatTolerance
-                : BbSpellHost.Distance(origin, destination) <= RepeatTolerance))
-            return unit.ForcedMove;
+        // An update hook that repeats a move sends every repeat, a move to the endpoint the unit already dashes to included. Riot's 151 replays,
+        // SkarnerImpale with Skarner standing still: a 0x61 on the victim at each of his 0.26 s passes, each at 2.6 x the distance left (600, 105,
+        // 39, 17, 11, 6). The 1.0.0.132 line sends one only (batch 371, owner finding 107): its hooks ran 30 times a second.
         if (length <= 1e-9)
             return Track(unit, InstantMove(destination, speed, source, effect), null, null);
 
@@ -436,6 +428,10 @@ internal sealed class BbScriptMoves
             // move from the step it starts in and the client from the packet's arrival, so this stop could reach the client before its own
             // landing and drop the unit out of the end of its arc (Kha'Zix's Leap: 0.03 s early). The server still stops the unit
             // (InstallStop); a landing off the announced end (a wall, a follow) keeps its stop.
+            // A dash crosses terrain and building stamps, so one a script cuts on its way (BBStopMove: Body Slam on contact) can end inside one:
+            // a champion cut over a nexus stayed in it. The unit goes to the nearest point it fits, the rule of a follow's terminal and of every
+            // teleport. An end on floor is unchanged.
+            if (unit.Alive && !move.Succeeded) unit.Position = spells.Movement.FollowingLanding(unit, unit.Position);
             if (unit.Alive && spells.Effects.IsReferenceReady(unit))
             {
                 var stop = spells.Movement.InstallStop(unit);

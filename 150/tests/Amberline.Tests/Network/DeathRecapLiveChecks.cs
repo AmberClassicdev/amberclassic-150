@@ -409,7 +409,8 @@ public static class DeathRecapLiveChecks
             // playtest B4 / retail sweep, 27 Sept 2026: R first installs the
             // 0.25-second applicator; its later removal creates the clone.
             TestAssert.True(owner.Buffs.Any(buff => buff.Name == "HallucinateApplicator"));
-            match.Runtime.Tick(.25);
+            // The applicator ends on the pass after its 0.25 s: the clone comes 0.26 to 0.51 s after the cast frame on Riot's servers.
+            match.Runtime.Tick(.5);
             var clone = match.Runtime.World.Entities.Values.Single(unit => unit.Kind == EntityKind.ShacoClone);
             owner.SpellRanks[3] = 3;
             if (itemProc)
@@ -722,7 +723,8 @@ public static class DeathRecapLiveChecks
         // Restore the production stat/passive state before measuring the
         // expected resolved amount. The initial champion tick installs
         // Orianna's self-ball defense before the delayed W is cast.
-        match.Runtime.Tick(0.01);
+        // The ball's defense comes with the pass that follows, before the missile's head reaches her centre (LineContact).
+        match.Runtime.Tick(0.5);
         match.Runtime.HeroStats.Refresh(victim);
         var preImpactSpellBlock = victim.SpellBlock;
         TestAssert.True(preImpactSpellBlock > 0.0,

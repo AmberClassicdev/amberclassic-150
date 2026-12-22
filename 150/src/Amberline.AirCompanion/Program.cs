@@ -261,7 +261,14 @@ public static class Program
         write ??= Console.WriteLine;
         var directory = Path.GetDirectoryName(Path.GetFullPath(stockExecutable))!;
         write(GameFolderReport.Describe(directory));
-        try { write(GameLanguagePack.Ensure(directory, GameLanguagePack.ResolveLocale(directory)).ToString()); }
+        try
+        {
+            var texts = GameLanguagePack.ResolveLocale(directory);
+            write(GameLanguagePack.Ensure(directory, texts).ToString());
+            // The voices' own language (GameVoices): its files are named after it, so they sit beside the texts' ones.
+            if (GameVoices.Read(directory) is { } voices && !voices.Equals(texts, StringComparison.OrdinalIgnoreCase))
+                write("voices: " + GameLanguagePack.Ensure(directory, voices));
+        }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         { write($"language-pack: not deployed ({exception.GetType().Name}); the game starts without it"); }
         // After the language pack, which adds files under DATA. The release line's step (batch 795): 1.0.0.132 builds no managed layout.
@@ -314,6 +321,8 @@ public static class Program
         if (stage.RemoteInvitation is null && stage.AirSource is null) return;
         GameLanguage.AccountKept = stage.RemoteInvitation is not null && StaySignedInFile.Exists(Path.Combine(stage.Root, "connections"));
         GameLanguage.Apply(Path.GetDirectoryName(Path.GetFullPath(stage.StockExecutable))!, stage.AirRoot, GameLanguage.Ask);
+        // A Chinese pack's login bundle can have come just now, after PrepareAir renamed the others' box.
+        if (stage.RemoteInvitation is not null) AirLoginLabel.Apply(stage.AirRoot);
     }
 
     private static async Task<int> RunManageAsync(string stageRoot)

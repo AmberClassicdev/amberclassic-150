@@ -73,6 +73,73 @@ public static partial class ChampionLiveRegressionChecks
         TestAssert.True(nautilus.SpellCooldowns[0] < full * 0.5, $"the cooldown is cut: {nautilus.SpellCooldowns[0]} of {full}");
     }
 
+    // Riot's replays: throws that met nothing end 1074 to 1075 from Nautilus in 1.0.0.146 (3) and 1073 to 1077 in 1.0.0.151 and 152 (17).
+    [Check("scripting.authored150-nautilus-q-reaches-1075")]
+    public static void NautilusQReach()
+    {
+        foreach (var (away, hooks) in new[] { (1000.0, true), (1065.0, true), (1085.0, false) })
+        {
+            using var match = new Match("Nautilus", Team.Order, enemyChampion: "Annie");
+            var nautilus = match.Hero(0);
+            var annie = match.Hero(1);
+            var navigation = match.Runtime.Spells.Movement.Navigation;
+            Position2? found = null;
+            for (var x = 1500.0; x < 12500.0 && found is null; x += 100.0)
+                for (var z = 1500.0; z < 12500.0 && found is null; z += 100.0)
+                    if (Enumerable.Range(0, 48).All(i => navigation.IsMovementWalkable(new Position2(x + 25.0 * i, z)))) found = new Position2(x, z);
+            TestAssert.True(found is not null, "1200 units of open ground");
+            nautilus.Position = found!.Value;
+            annie.Position = new Position2(nautilus.Position.X + away, nautilus.Position.Z);
+            RealHealth150(match, annie);
+            TestAssert.True(Cast150(match, nautilus, 0, annie.Position), "Dredge Line is cast");
+            var hooked = false;
+            for (var t = 0.0; t < 1.2; t += 1.0 / 30.0)
+            {
+                match.Runtime.Tick(1.0 / 30.0);
+                hooked |= HasBuff150(annie, "NautilusAnchorDragRoot");
+            }
+            TestAssert.Equal(hooks, hooked, $"an enemy {away} away is hooked");
+        }
+    }
+
+    [Check("scripting.authored150-nautilus-q-hooks-an-enemy-against-a-wall")]
+    public static void NautilusQAgainstAWall()
+    {
+        var cases = 0;
+        foreach (var (steps, gap) in new[] { (5, 25.0), (6, 25.0), (7, 25.0), (12, 25.0), (13, 25.0), (14, 25.0), (13, -40.0) })
+        {
+            using var match = new Match("Nautilus", Team.Order, enemyChampion: "Annie");
+            var nautilus = match.Hero(0);
+            var annie = match.Hero(1);
+            var navigation = match.Runtime.Spells.Movement.Navigation;
+            // Open ground up to a wall that starts the given number of 25 unit steps east (NautilusAnchorDrag looks for the wall in such steps).
+            Position2? found = null;
+            for (var x = 1500.0; x < 12500.0 && found is null; x += 25.0)
+                for (var z = 1500.0; z < 12500.0 && found is null; z += 100.0)
+                    if (Enumerable.Range(0, steps).All(i => navigation.IsMovementWalkable(new Position2(x + 25.0 * i, z))) &&
+                        !navigation.IsMovementWalkable(new Position2(x + 25.0 * steps, z))) found = new Position2(x, z);
+            TestAssert.True(found is not null, $"a wall {steps} steps away");
+            nautilus.Position = found!.Value;
+            var wall = 25.0 * steps;
+            annie.Position = new Position2(nautilus.Position.X + wall - gap, nautilus.Position.Z);
+            RealHealth150(match, annie);
+            TestAssert.True(Cast150(match, nautilus, 0, new Position2(nautilus.Position.X + 900.0, nautilus.Position.Z)), "Dredge Line is cast");
+            var hooked = false;
+            var drops = 0;
+            for (var t = 0.0; t < 1.2; t += 1.0 / 30.0)
+            {
+                var before = annie.Health;
+                match.Runtime.Tick(1.0 / 30.0);
+                if (annie.Health < before - 1.0) drops++;
+                hooked |= HasBuff150(annie, "NautilusAnchorDragRoot");
+            }
+            TestAssert.Equal(gap > 0.0, hooked, $"an enemy {gap} short of a wall {wall} away is hooked");
+            TestAssert.Equal(gap > 0.0, drops > 0, $"and hurt ({gap} short of a wall {wall} away)");
+            cases++;
+        }
+        TestAssert.Equal(7, cases, "every case ran");
+    }
+
     [Check("scripting.authored150-nautilus-w-shields-and-burns-around-his-target")]
     public static void NautilusW()
     {
@@ -95,20 +162,32 @@ public static partial class ChampionLiveRegressionChecks
             $"the second half ({burn:0.0}) a second after the hit: " + string.Join(", ", drops));
     }
 
+    // Riot's 1.0.0.151 replay 079770ba, 76 casts, from the point 25 in front of Nautilus: the first wave strikes up to 350, the second from 200 to
+    // 450, the third from 325 to 575.
     [Check("scripting.authored150-nautilus-e-three-waves-full-then-half")]
     public static void NautilusE()
     {
         using var match = new Match("Nautilus", Team.Order, enemyChampion: "Annie");
         var nautilus = match.Hero(0);
         var annie = match.Hero(1);
-        annie.Position = new Position2(nautilus.Position.X + 80.0, nautilus.Position.Z);
-        annie.Health = annie.MaxHealth;
-        TestAssert.True(Cast150(match, nautilus, 2, nautilus.Position), "Riptide is cast");
-        var drops = Drops150(match, annie, 1.5);
         var full = Mitigated150(Effect150("NautilusSplashZone", 1, 1) + Ap150(nautilus, "NautilusSplashZone"), annie.SpellBlock);
-        TestAssert.Equal(3, drops.Count, "three waves reach Annie near him: " + string.Join(", ", drops));
-        TestAssert.Near(full * 0.5, drops[2].Damage, 2.0, "a further wave deals half");
-        TestAssert.True(HasBuff150(annie, "NautilusSplashZoneSlow"), "slowed");
+        // The first slow makes the server work out Annie's own maximum health, in place of the 5 000 the bench starts her with: one cast before the counts.
+        annie.Position = new Position2(nautilus.Position.X + 100.0, nautilus.Position.Z);
+        TestAssert.True(Cast150(match, nautilus, 2, nautilus.Position), "the first Riptide is cast");
+        for (var t = 0.0; t < 12.5; t += 0.05) match.Runtime.Tick(0.05);
+        foreach (var (away, waves) in new[] { (80.0, 1), (180.0, 1), (220.0, 2), (337.0, 3), (400.0, 2), (440.0, 2), (460.0, 1), (560.0, 1), (590.0, 0) })
+        {
+            nautilus.Facing = new Position2(1.0, 0.0);
+            annie.Position = new Position2(nautilus.Position.X + 25.0 + away, nautilus.Position.Z);
+            annie.Health = annie.MaxHealth;
+            nautilus.Mana = nautilus.MaxMana;
+            TestAssert.True(Cast150(match, nautilus, 2, nautilus.Position), "Riptide is cast");
+            var drops = Drops150(match, annie, 1.5);
+            TestAssert.Equal(waves, drops.Count, $"waves that reach a unit {away} from the centre: " + string.Join(", ", drops));
+            for (var i = 0; i < drops.Count; i++) TestAssert.Near(i == 0 ? full : full * 0.5, drops[i].Damage, 2.0, $"wave {i + 1} of {waves} at {away}");
+            if (waves > 0) TestAssert.True(HasBuff150(annie, "NautilusSplashZoneSlow"), "slowed");
+            for (var t = 0.0; t < 11.0; t += 0.05) match.Runtime.Tick(0.05);
+        }
     }
 
     [Check("scripting.authored150-nautilus-r-erupts-under-its-target-and-lifts-the-path")]
@@ -130,6 +209,33 @@ public static partial class ChampionLiveRegressionChecks
             drops[0].Damage, 2.0, "the eruption's damage");
         TestAssert.True(drops[0].T > 0.3, "after the wave's travel");
         TestAssert.True(ashe.Health < asheHealth - 1.0, "the wave hit Ashe on its path");
+    }
+
+    /// <summary>
+    /// The 25 casts of Riot's 1.0.0.151 and 152 replays 079770ba and 432f12ba: the charge starts 350 in front of Nautilus, and the enemies around the
+    /// target that it did not run over are thrown away from the target when it erupts.
+    /// </summary>
+    [Check("scripting.authored150-nautilus-r-throws-the-enemies-around-its-target-away-as-riot")]
+    public static void NautilusRKnockAway()
+    {
+        using var match = new Match("Nautilus", Team.Order, enemyChampion: "Annie", extraEnemy: true, extraEnemyChampion: "Ashe");
+        var nautilus = match.Hero(0);
+        var annie = match.Hero(1);
+        var ashe = match.Hero(2);
+        // Along the middle lane, on open ground.
+        nautilus.Position = new Position2(6000.0, 6000.0);
+        annie.Position = new Position2(6500.0, 6500.0);
+        ashe.Position = new Position2(6675.0, 6675.0);
+        annie.Health = annie.MaxHealth;
+        RealHealth150(match, ashe);
+        var before = ashe.Position;
+        TestAssert.True(Cast150(match, nautilus, 3, annie.Position, annie), "Depth Charge is cast on Annie");
+        var drops = Drops150(match, ashe, 2.5);
+        TestAssert.Equal(1, drops.Count, "Ashe, 247 behind Annie, is hit once: " + string.Join(", ", drops));
+        TestAssert.Near(Mitigated150(Effect150("NautilusGrandLine", 1, 1) + Ap150(nautilus, "NautilusGrandLine"), ashe.SpellBlock),
+            drops[0].Damage, 2.0, "the damage of an enemy on the way");
+        TestAssert.Near(120.0 / Math.Sqrt(2.0), ashe.Position.X - before.X, 12.0, "thrown straight away from Annie, x");
+        TestAssert.Near(120.0 / Math.Sqrt(2.0), ashe.Position.Z - before.Z, 12.0, "thrown straight away from Annie, z");
     }
 
     [Check("scripting.authored150-nautilus-passive-roots-once-per-target")]

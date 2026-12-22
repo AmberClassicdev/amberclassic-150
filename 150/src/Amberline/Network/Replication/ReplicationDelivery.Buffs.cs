@@ -1,3 +1,4 @@
+using Amberline.Core.Buffs;
 using Amberline.Network.Protocol;
 using Amberline.Simulation.Spells;
 using Amberline.Simulation.Spells.Champions;
@@ -41,13 +42,14 @@ public sealed partial class ReplicationDelivery
         // Batch 909: the running time the add carries (ProtocolSpellEffectSink.WireRunning, the time the buff's timer has run) goes out on the
         // 0x1F only, where it keeps the HUD ring's total over a count change; a fresh add (0xBF) and a renewal (0x32) still carry 0, as before
         // (Reconstruction: their client effect with a non-zero running time, the late-sight ring and the 0x32's torch anchor, is unconfirmed).
-        if (!IsHeldRenewal(view, packet.Plaintext.Span, out var add, out var held))
+        if (!IsHeldRenewal(view, packet, out var add, out var held))
             return add.RunningTime > 0f ? SpellPackets.AddBuff(add with { RunningTime = 0f }) : packet;
         // 1.0.0.150 (20 December 2026): a renewal of a stacked copy (count above 1, a stack held at its cap included) goes out as the 0x1F
         // (0x1C on the 150 wire) carrying the unchanged count, never as the 0x32 (0x2F): replays 150/1501/151, 0 renewals 0x2F of a copy
         // whose count was above 1, against 10 062 count packets with an unchanged count for GravesPassiveGrit, 1 908 VolibearWStats,
-        // 1 099 JaxRelentlessAssaultAS, Warwick's passive and Poppy's W alike. Single-count renewals keep the choice below (Riot used both).
-        return held.Count != add.Count || add.Count > 1 || ClientActivationFx(add)
+        // 1 099 JaxRelentlessAssaultAS, Warwick's passive and Poppy's W alike. A single-count renewal goes by the script's add type
+        // (BuffPayload.RenewsByCount150), a common control a native puts back (NearSight 880, Slow, Silence, Fear) by the count packet.
+        return held.Count != add.Count || add.Count > 1 || RenewsByCount(add, packet)
             ? SpellPackets.UpdateBuffCount(add.TargetNetId, add.Slot, add.Count, add.Duration,
                 add.CasterNetId, add.RunningTime)
             : SpellPackets.RenewBuff(add.TargetNetId, add.Slot, add.Duration, add.CasterNetId, 0f);
@@ -68,7 +70,7 @@ public sealed partial class ReplicationDelivery
             !view.Buffs.TryGetValue((BinaryPrimitives.ReadUInt32LittleEndian(bytes[1..]), bytes[5]), out var held))
             return null;
         var hash = BinaryPrimitives.ReadUInt32LittleEndian(bytes[9..]);
-        if (held.Hash != hash || SimulationTime() < held.EndsAt) return null;
+        if (held.Hash != hash || SimulationTime() < held.EndsAt + OwnPassGrace(packet)) return null;
         return SpellPackets.RemoveBuff(BinaryPrimitives.ReadUInt32LittleEndian(bytes[1..]), bytes[5], hash);
     }
 
@@ -78,24 +80,29 @@ public sealed partial class ReplicationDelivery
     /// not a live instance to renew: both silent handlers return at once when the slot's stack list is empty, so the add stays an add and re-presents
     /// the buff. The periodic re-adds must not land here (BuffPayload.WireDurationMargin keeps the copy alive across the interval).
     /// </summary>
-    private bool IsHeldRenewal(ReplicationView view, ReadOnlySpan<byte> bytes, out BuffAdd add,
+    private bool IsHeldRenewal(ReplicationView view, PlaintextPacket packet, out BuffAdd add,
         out (uint Hash, byte Count, double EndsAt) held)
     {
         held = default;
+        var bytes = packet.Plaintext.Span;
         return SpellPackets.TryReadBuffAdd(bytes, out add) &&
             add.Count != 0 && float.IsFinite(add.Duration) && add.Duration >= 0f &&
             float.IsFinite(add.RunningTime) &&
             view.Buffs.TryGetValue((add.TargetNetId, add.Slot), out held) &&
             held.Hash == add.BuffNameHash &&
-            SimulationTime() < held.EndsAt;
+            SimulationTime() < held.EndsAt + OwnPassGrace(packet);
     }
+
+    // 1.0.0.150: how long past its sent end a copy is still the one the server renews. The server's own expiry comes on the holder's pass, up to
+    // 0.27 s after that end, and its remove clears the copy, so a copy held here is one the server still has (BbBuffRuntime.MeetsLapsed).
+    private static double OwnPassGrace(PlaintextPacket packet) => packet.MeetsLapsedBuff ? 0.3 : 0.0;
 
     /// <summary>
     /// Reconstruction (batch 389): pairs this flush's buff adds and removes of one name on one unit. Two buff packets pair when they are adjacent for their
     /// unit and slot (0xBF, 0x7F, 0x1F and 0x32 are the slot's packets, so any other one of them between keeps the pair apart), one is an add and the other
     /// a remove of the same name hash, and both carry the same observer target and global flag, so they reach a viewer alike. A retirement ends the run:
-    /// it clears a unit's buffs from the ledger mid-flush. Retail's flush of such a pair is not in the shipped files; the client draws nothing for a copy
-    /// that is created and destroyed in one frame, and a renewal changes only the copy the client already holds.
+    /// it clears a unit's buffs from the ledger mid-flush. A renewal changes only the copy the client
+    /// already holds.
     /// </summary>
     private void PairBuffDeltas()
     {
@@ -150,9 +157,10 @@ public sealed partial class ReplicationDelivery
 
     /// <summary>
     /// Reconstruction (batch 389): whether one half of a paired buff delta stays off this observer's wire. The decision reads what the observer holds: the
-    /// ledger of delivered packets (<see cref="TrackBuff"/>). An add of a slot the observer holds nothing in is left off with the remove that follows it:
-    /// the client would create and destroy one copy in one frame. A remove of a slot the observer holds nothing in is a no-op, so it is left off with
-    /// its add. A remove of a copy the observer holds goes out, and so does the add that follows it (see the note in the body); the 132 line turns
+    /// ledger of delivered packets (<see cref="TrackBuff"/>). An add goes out even when its remove follows in the same flush (1.0.0.150, 21 December
+    /// 2026): Riot's servers sent both, 20 504 such pairs under 260 buff names in the replays, and the add is what plays the buff's OnBuffActivate
+    /// sound. It was left off until then, so an Ignite whose first tick killed in the frame of its cast was silent. A remove of a slot the observer
+    /// holds nothing in is a no-op, so it is left off. A remove of a copy the observer holds goes out, and so does the add that follows it (see the note in the body); the 132 line turns
     /// that pair into one renewal. The second half of a remove-then-add pair always goes out. Both halves are
     /// judged against the same ledger state for the slot: nothing between them touches it, and both are routed to the observer or neither is.
     /// </summary>
@@ -163,8 +171,7 @@ public sealed partial class ReplicationDelivery
         var bytes = message.Packet.Plaintext.Span;
         var holds = observer.View.Buffs.TryGetValue(
             (BinaryPrimitives.ReadUInt32LittleEndian(bytes[1..]), bytes[5]), out var copy);
-        if (bytes[0] == SpellPackets.BuffAddOpcode)
-            return pair.First && !holds;
+        if (bytes[0] == SpellPackets.BuffAddOpcode) return false;
         if (!pair.First) return !holds;
         // 1.0.0.150 (20 December 2026): a remove of a copy the observer holds goes out, and the add that follows it is a fresh add, as Riot's server
         // sent a buff that a script clears and adds back in one frame. Replays 150/151: Irelia's IreliaIonianDuelist (CharScriptIrelia: BBSpellBuffClear,
@@ -173,10 +180,16 @@ public sealed partial class ReplicationDelivery
         return !holds;
     }
 
-    /// <summary>Whether the buff in this add's slot paints an activation particle of its own on the client.</summary>
-    private bool ClientActivationFx(BuffAdd add) =>
-        World.Get(add.TargetNetId)?.Buffs.FirstOrDefault(buff => buff.Slot == add.Slot) is { } live &&
-        live.Payload.ClientActivationFx;
+    /// <summary>
+    /// Whether a single-count renewal of the buff in this add's slot goes out as the count packet: Riot's choice by the script's add type, else the
+    /// silent form for a buff that paints an activation particle of its own on the client.
+    /// </summary>
+    private bool RenewsByCount(BuffAdd add, PlaintextPacket packet)
+    {
+        if (World.Get(add.TargetNetId)?.Buffs.FirstOrDefault(buff => buff.Slot == add.Slot) is not { } live)
+            return packet.RenewsByCount150; // gone before this flush: its remove follows
+        return live.Payload.RenewsByCount150 ?? (live.Payload.ClientActivationFx || live.Type is BuffType.NearSight or BuffType.Silence or BuffType.Fear or BuffType.Stun);
+    }
 
     private static bool IsRefreshRebuilt(PlaintextPacket packet)
     {

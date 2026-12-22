@@ -5,6 +5,7 @@ using Amberline.Network.Replication;
 using Amberline.Scripting.BuildingBlocks;
 using Amberline.Scripting.BuildingBlocks.Runtime;
 using Amberline.Simulation.Buffs;
+using Amberline.Simulation.Combat;
 
 namespace Amberline.Simulation.Spells.Bb;
 
@@ -335,7 +336,7 @@ internal sealed class BbSpellHost : IBbHost
     // globals BuildingBlocksBase.luaobj calls are not registered by the stock client (no string in the exe), so their bodies are
     // server-only. The only client code with the same names is the shared sphere helper
     // the helper BBDistanceBetweenObjectsSq(a, b, margin) = d^2 - (ra + rb + margin)^2 (batch 331: the same body in the client, each
-    // radius the bounding radius = GameplayCollisionRadius x skin scale, i.e. CombatRadius), which returns a
+    // radius the bounding radius = GameplayCollisionRadius x model scale, HitRadius), which returns a
     // squared surplus used for range tests (the within-distance test is below 0, the Target targeter's range check of a
     // spell with CastRangeUseBoundingBoxes, the spell's cast reach, SpellSystem.UnitCastReach), not a distance a script could read. The unit overload takes the gap between the two bodies, the
     // reading the helper's radii suggest and the one Orianna's numbers need: OrianaGhost picks the ball up at "Distance <= 25" (a unit
@@ -349,7 +350,7 @@ internal sealed class BbSpellHost : IBbHost
     {
         var first = UnitOrSelf(a);
         var second = UnitOrSelf(b);
-        return Math.Max(0.0, Distance(first.Position, second.Position) - first.CombatRadius - second.CombatRadius);
+        return Math.Max(0.0, Distance(first.Position, second.Position) - HitRadius.Of(first) - HitRadius.Of(second));
     }
     public double DistanceBetweenObjectAndPoint(object? unit, object? point) => Distance(UnitOrSelf(unit).Position, Ground(point));
     public double DistanceBetweenPoints(object? a, object? b) => Distance(Ground(a), Ground(b));
@@ -616,6 +617,15 @@ internal sealed class BbSpellHost : IBbHost
             // GetPercentCooldownMod. Nothing is sent: the minion's LOCAL1 table has no mPercentCooldownMod,
             // only the hero's.
             case "PercentCooldownMod": pet.CooldownMod += delta; return;
+            // YoumusBlade (item 3142's own buff, +20) on a clone that wears its hero's items. A clone is made with its source's penetration
+            // outside buffs, this permanent amount included (SharedCloneService), so it would count twice; any other unit takes it on its seed.
+            case "FlatArmorPenetrationMod":
+                if (pet.PetState is { CloneSourceNetId: > 0 }) return;
+                var seed = pet.PenetrationBaseline ??= (pet.ArmorPenetrationFlat, pet.ArmorPenetrationPercent, pet.MagicPenetrationFlat, pet.MagicPenetrationPercent);
+                seed.Item1 += delta;
+                pet.PenetrationBaseline = seed;
+                BuffLifecycle.RecomputeNpcPenetration(pet);
+                return;
             default: throw Unbound($"{stat} on a non-hero unit", "M3");
         }
         if (Spells.Effects.IsReferenceReady(pet)) Spells.Effects.SendStats(pet);
@@ -804,6 +814,9 @@ internal sealed class BbSpellHost : IBbHost
         // the native copied from a stealthed Shaco): the payload model holds a status only through a buff, and a new unit holds none, so there is
         // nothing to clear. Setting one on another unit has no holder and stays unbound.
         if (!BbRuntime.Truthy(value) && HasFrame && !ReferenceEquals(UnitOrSelf(unit), Frame.Owner)) return;
+        // NearSight.luaobj sets its status from its activation and its stats hook and clears it from its deactivation (BBApplyNearSight adds that
+        // buff): the sight rules read the buff's type (BuffType.NearSight), so the live buff is the status and the clear must not end another's.
+        if (status is BbSetStatus.SetNearSight && (BbRuntime.Truthy(value) || HasFrame && Frame.Buff?.State.Type == BuffType.NearSight)) return;
         // ResistantSkin.luaobj's OnBuffActivate clears the Baron's control statuses on itself (SetFeared, SetNearSight, SetSleep, SetTaunted,
         // SetCharmed, SetNetted; blocks 0338-0432, SrcValue false, TargetVar Owner). This engine keeps those controls as native buffs, not as
         // status bits, so the clear removes the buffs of that type from this unit only; a charm clear finds nothing (BuffType has no Charm).

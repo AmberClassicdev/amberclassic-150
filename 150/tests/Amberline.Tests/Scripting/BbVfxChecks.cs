@@ -107,7 +107,7 @@ public static class BbVfxChecks
             TestAssert.Equal(new[] { match.Foe.NetId, minion.NetId }.OrderBy(id => id).ToArray(),
                 stars.Select(call => call.Bind).OrderBy(id => id).ToArray(), "bound to each victim");
             // 1.0.0.150 (Riot's replays): the hit effect is bound to the victim, no target object, no bone (HitBoneName empty), at the origin.
-            TestAssert.True(stars.All(call => call.Target == 0 && call.Bone is null && call.Source == default(Position2)), "no target object, no bone, at the origin");
+            TestAssert.True(stars.All(call => call.Target == 0 && call.Bone is null && call.Source != default(Position2)), "no target object, no bone, at the victim");
             TestAssert.Equal(0, Calls(match, "Starcall_tar2.troy").Count, "the switched-off after effect is not drawn");
             TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed");
         }
@@ -311,9 +311,9 @@ public static class BbVfxChecks
         Run(match, wire, 1.0);
         var stars = Packets(wire, 0x8D).Select(Fx).Where(fx => fx.Hash == SpellPackets.BuffNameHash("Starcall_tar")).ToList();
         TestAssert.Equal(1, stars.Count, "one 0x8C Starcall_tar for the one enemy in range");
-        // 1.0.0.150 (Riot's replays: AlphaStrike_tar, BlindShot_tar, Dazzle_tar): flags 0, bound to the unit hit, no target, Soraka as the fourth id.
-        TestAssert.Equal((match.Foe.NetId, 0u, 0u, (ushort)0), (stars[0].Bind, stars[0].Target, stars[0].Bone, stars[0].Flags),
-            "the enemy as its bind, no target, no bone (HitBoneName is empty), flags 0");
+        // 1.0.0.150 (Riot's 1.0.0.151 replays: 598 Starcall_tar of 598): flags 0x20, bound to the unit hit, no target, Soraka as the fourth id.
+        TestAssert.Equal((match.Foe.NetId, 0u, 0u, (ushort)0x20), (stars[0].Bind, stars[0].Target, stars[0].Bone, stars[0].Flags),
+            "the enemy as its bind, no target, no bone (HitBoneName is empty), flags 0x20");
     }
 
     [Check("scripting.bb-vfx-kayle-e-attacks-hit-at-the-cast-frame-and-show-the-nova")]
@@ -735,10 +735,9 @@ public static class BbVfxChecks
         {
             var fx = Packets(wire, 0x8D).Select(Fx).ToList();
             var seen = string.Join(",", fx.Select(f => $"{f.Hash:X8} bind {f.Bind:X} target {f.Target:X}"));
-            // Unbound (Bind 0) at the point. The target object is the Nasus: the 132 scripts name Target or Owner as TargetObjectVar, and a
-            // the engine's Target of a point cast is the caster (the 126 check asserted no target object).
+            // Unbound (bind 0) at the point, with no target object: 405 of 405 on Riot's 1.0.0.151/152 servers.
             foreach (var name in new[] { "warning", "afterburn", zone })
-                TestAssert.True(fx.Any(f => f.Hash == SpellPackets.BuffNameHash("nassus_spiritFire_" + name) && f.Bind == 0 && f.Target == match.Hero.NetId),
+                TestAssert.True(fx.Any(f => f.Hash == SpellPackets.BuffNameHash("nassus_spiritFire_" + name) && f.Bind == 0 && f.Target == 0),
                     $"{seat} client gets nassus_spiritFire_{name} unbound: {seen}");
             TestAssert.False(fx.Any(f => f.Hash == SpellPackets.BuffNameHash("nassus_spiritFire_" + other)), $"not the other team's zone: {seen}");
         }

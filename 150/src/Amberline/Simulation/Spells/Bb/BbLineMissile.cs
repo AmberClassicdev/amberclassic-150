@@ -11,8 +11,7 @@ namespace Amberline.Simulation.Spells.Bb;
 /// in the shared projectile queue. It starts when the parent's windup ends, flies straight at the missile speed for the child's cast
 /// range and, because the child's <c>LineMissileBounces</c> is set, turns back toward its caster and flies home; every unit the
 /// swept line meets takes the child script's <c>TargetExecute</c> once per pass (the hit list is emptied at the turn: the spell
-/// text says it damages "each way"). The geometry mirrors the hand-written line missiles (contact radius = LineWidth + the unit's
-/// combat radius, <c>Geometry.SweptContact</c>), the turn mirrors the missile's update routine:
+/// text says it damages "each way"). A unit is met as the head passes its centre (<see cref="LineContact"/>), the turn mirrors the missile's update routine:
 /// at the end of its range a missile with a non-zero bounce count sets the bounced flag and aims at its caster's current position.
 /// Two more data rules of the same function: <c>LineMissileTrackUnits</c> (the line chases the unit its cast named, see <see cref="Track"/>) and
 /// <c>LineMissileCollisionFromStartPoint</c> (the swept contact starts at the launch point, see <see cref="Advance"/>).
@@ -45,6 +44,7 @@ internal sealed class BbLineMissile : ISharedSpellProjectile, ILaunchAnnouncer
     private readonly double _width;
     private readonly HashSet<string> _flags;
     private readonly HashSet<uint> _hit = new();
+    private readonly LineContact _contact = new();
     // The script-visible life of the missile: launch, update and end hooks, BBDestroyMissile.
     private readonly BbMissileFlight _flight;
     // The worldless caster the replication layer builds for a line cast by a unit the clients never saw (Janna's TestCube); null otherwise.
@@ -53,6 +53,8 @@ internal sealed class BbLineMissile : ISharedSpellProjectile, ILaunchAnnouncer
     private int _bounces;
     private bool _launched;
     private bool _returning;
+    // The clients were told where the line turns (ChangeMissileTarget).
+    private bool _turnTold;
     // 1.0.0.150 LineMissileUsesAccelerationForBounce (new since 132; only DravenR sets it): the line brakes by MissileAccel before its end
     // point, turns there and speeds up again on its way back.
     private readonly bool _bounceByAccel;
@@ -93,9 +95,13 @@ internal sealed class BbLineMissile : ISharedSpellProjectile, ILaunchAnnouncer
         _castInfo = castInfo;
         _missileNetId = castInfo.MissileNetId;
         _delay = Math.Max(0.0, delay);
+        _delay += host.Spells.WindupLead(caster, _delay);
         _aim = aim;
         _range = data.LineRangeAt(rank);
-        _endsAtTargetPoint = BbChampionModule.RawCount(data, "SpellData*LineMissileEndsAtTargetPoint") != 0;
+        // NOT RETAIL (150/scripts): a script written for Amberline may ask for the same end when its spell data does not (NautilusAnchorDragMissile, whose
+        // data range is 25000 and whose throw found the wall first). The shipped scripts never set this global.
+        _endsAtTargetPoint = BbChampionModule.RawCount(data, "SpellData*LineMissileEndsAtTargetPoint") != 0 ||
+            script.Global("LineMissileEndsAtTargetPoint150") is Amberline.Scripting.BuildingBlocks.BbValue.Number { Value: not 0.0 };
         _speed = data.MissileSpeed;
         _fixedTravel = data.MissileFixedTravelTime;
         _accel = ChampionSpellSupport.RawNumber(data, "SpellData*MissileAccel");
@@ -196,6 +202,7 @@ internal sealed class BbLineMissile : ISharedSpellProjectile, ILaunchAnnouncer
                     _bounces--;
                     _returning = true;
                     _hit.Clear();
+                    _contact.Turn();
                     continue;
                 }
             }
@@ -211,6 +218,7 @@ internal sealed class BbLineMissile : ISharedSpellProjectile, ILaunchAnnouncer
                 _bounces--;
                 _returning = true;
                 _hit.Clear();
+                _contact.Turn();
             }
             else
             {
@@ -418,6 +426,7 @@ internal sealed class BbLineMissile : ISharedSpellProjectile, ILaunchAnnouncer
                 var end = ChampionSpellSupport.Raised(ChampionSpellSupport.Ground(system,
                     _origin + new Position2(_direction.X * _range, _direction.Z * _range)), _height);
                 system.Effects.SendMissileRetarget(_missileNetId, end);
+                _turnTold = true;
             }
         }
         if (dt <= 0.0) return 0.0;
@@ -467,30 +476,27 @@ internal sealed class BbLineMissile : ISharedSpellProjectile, ILaunchAnnouncer
         // met by the first step. The bounce pass keeps its own sweep.
         var old = _fromStart && !_returning ? _origin : _position;
         _traveled += _returning ? 0.0 : step;
-        // Batch 582 (owner finding 121, Urgot R's arrows; Reconstruction): a line at least as wide as it is long meets a unit when its head reaches
-        // the unit's body, not when the unit enters the round end of the width around the head. Urgot's swap arrows (UrgotSwapMissile and
-        // UrgotSwapMissile2: LineWidth 1200, CastRange 800, the only shipped lines this wide) are cast at the other champion about 800 away, and their
-        // TargetExecute destroys them on the unit that holds UrgotSwapMarker; with the round end (1200 + 65) every arrow met that champion on its
-        // first step and its 0x5D left in the flush of its 0x41, so no arrow flew. The owner's retail look: the arrows fly from one champion to the
-        // other. Retail's contact geometry is server-only; narrower lines keep the round end.
-        var square = _width >= _range;
+        // The width counts across the line only: the head has to reach the unit's centre (LineContact). Urgot's swap arrows, wider than they are
+        // long, fly from one champion to the other by the same rule (batch 582 gave them their own).
         // A tracking line meets the unit it tracks on arrival only (Track, batch 707).
-        var hits = system.World.Entities.Values
-            .Where(unit => !_hit.Contains(unit.NetId) && !ReferenceEquals(unit, _tracked) && Admissible(system, unit))
-            .Select(unit => (Unit: unit, Contact: square
-                ? Geometry.SweptHeadContact(old, next, unit.Position, _width + unit.CombatRadius, unit.CombatRadius)
-                : Geometry.SweptContact(old, next, unit.Position, _width + unit.CombatRadius)))
-            .Where(item => item.Contact is not null)
-            .OrderBy(item => item.Contact!.Value).ThenBy(item => item.Unit.NetId)
-            .ToArray();
-        _position = next;
-        _flight.Move(next);
-        foreach (var (unit, _) in hits)
+        var hits = _contact.Met(system.World.Entities.Values, old, next, _width,
+            unit => !_hit.Contains(unit.NetId) && !ReferenceEquals(unit, _tracked) && Admissible(system, unit));
+        // The step's hits and its update hooks run in the order the head reaches them: an update that destroys the line (Jayce's Shock Blast at the
+        // Acceleration Gate) does not take the hits of the units the head passed before it. Reconstruction: retail's order is server-only.
+        var behind = ChampionSpellSupport.Distance(old, _position);
+        var struck = 0;
+        void StrikeUpTo(double flown)
         {
-            // A script that destroyed the missile (its update hook, or the hit before: Rocket Grab, Mystic Shot) takes no further unit.
-            if (!unit.Alive || _flight.Destroyed) continue;
-            Strike(system, unit);
+            for (; struck < hits.Count && hits[struck].Along - behind <= flown + 1e-6; struck++)
+            {
+                // A script that destroyed the missile (its update hook, or the hit before: Rocket Grab, Mystic Shot) takes no further unit.
+                if (!hits[struck].Unit.Alive || _flight.Destroyed) continue;
+                Strike(system, hits[struck].Unit);
+            }
         }
+        _position = next;
+        _flight.Move(next, before: StrikeUpTo);
+        StrikeUpTo(double.PositiveInfinity);
     }
 
     private bool Admissible(SpellSystem system, Entity unit) =>
@@ -530,8 +536,7 @@ internal sealed class BbLineMissile : ISharedSpellProjectile, ILaunchAnnouncer
             itemId: _itemId);
         // Batch 909 (owner decision, 19 November 2026, from Sejuani's champion spotlight: Glacial Prison's explosion "centered on the target"). A
         // line its own hit destroys (the TargetExecute's BBDestroyMissile) ends at the centre of the unit it struck: that is the MissileEndPosition
-        // its end hooks get, not the head's point at the step, which the swept contact (LineWidth + the unit's radius) left 150-175 units short of
-        // the unit. Who reads it (the 132 scripts' end hooks on a line destroyed on a hit): SejuaniGlacialPrisonStart's nova, sejuani_ult_tar and
+        // its end hooks get, not the head's point at the step, which can be beside the unit (LineWidth + its radius). Who reads it (the 132 scripts' end hooks on a line destroyed on a hit): SejuaniGlacialPrisonStart's nova, sejuani_ult_tar and
         // its 450 area; GravesChargeShotShot's cone, cast from 150 short of the end; FizzMarinerDoomMissile's fish position, which its
         // TargetExecute already takes from the target. Reconstruction: retail's server-side end of a line at a hit is not in the client.
         if (_flight.Destroyed) _struckEnd ??= centre;
@@ -540,7 +545,14 @@ internal sealed class BbLineMissile : ISharedSpellProjectile, ILaunchAnnouncer
     private bool Finish(SpellSystem system, Entity? reached = null)
     {
         // A destroyed missile's client object went at the call; the natural end tells the client now.
-        if (_missileNetId != 0 && !_flight.Destroyed) system.Effects.SendDestroyMissile(_missileNetId);
+        // Draven's Whirling Death back at its caster: the clients end the axes themselves there. Riot 1.0.0.151 sent no 0x57 for any of the 36
+        // DravenR it had turned (0xEB), one for each of the 2 it had not (replays 079770ba, 211df6cf, 707c7a20, 8975ee14). Only a view that got the
+        // missile late is told.
+        if (_missileNetId != 0 && !_flight.Destroyed)
+        {
+            if (_turnTold && _returning) system.Effects.RetireCastMissile(_missileNetId);
+            else system.Effects.SendDestroyMissile(_missileNetId);
+        }
         // Batch 695: only a projection that stands for no unit of the entity paths is retired with its line. A world unit they serve (any but an
         // un-announced placemarker: Janna's TestCube is announced, Entity.Announced) stays on the clients until its own death, which they send;
         // retiring it put an 0xA6 on the wire while it lived, and the next visibility refresh created it a second time.

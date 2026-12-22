@@ -38,7 +38,7 @@ public sealed partial class UtilityBrain : IBrain
     private const double OwnEffect = 0.05, HealRoom = 0.7, HealBelow = 0.65, UltHealFight = 0.5, UltHealAlone = 0.4, UltHealAlly = 0.4;
     private const double MinionCall = 600.0, MinionHitsASecond = 0.8, TradeSeconds = 3.0, WaveCost = 0.12, MobCost = 0.08, MobCostFor = 0.15;
     private const double WaveNear = 900.0, WaveStandoff = 800.0, WaveHome = 0.2;
-    private const double LastHitSoon = 2.0, LastHitWalk = 400.0;
+    private const double LastHitWalk = 400.0;
     private const double HealSelf = 0.35, HealAlly = 0.25, HealReach = 800.0, IgniteAllin = 0.5, FlashChased = 0.35, FlashKill = 0.25;
     private const double AimFloor = 300.0, TemperLow = 0.7, TemperHigh = 1.4, PressBelow = 0.5, PressLead = 0.2;
     private const double HuntHealth = 0.5, HuntNear = 1500.0, HuntSeconds = 5.0, HuntBeyond = 700.0;
@@ -389,6 +389,9 @@ public sealed partial class UtilityBrain : IBrain
     private void UpdatePlan(Observation o)
     {
         var me = o.Self.Unit;
+        // 1.0.0.150 (owner, 22 December 2026): the team's mind draws the plan once for all its bots, what a person asks weighed in it
+        // (TeamMind.Asks.cs). An order used to skip the mind: for 45 s its errand and its team's word on the fight stood still.
+        if (Minded(o)) { MindPlan(o); return; }
         if (!Plans(o)) { _plan = Plan.None; return; }
         var tt = Tt(o);
         var lanes = tt ? new[] { 0, 2 } : new[] { 0, 1, 2 };
@@ -754,6 +757,9 @@ public sealed partial class UtilityBrain : IBrain
     // NOT RETAIL (Amber Classic, owner 17 December 2026: "faire en sorte que les bots communiquent par écrit"): its team chat calls of
     // this decision (BrainSeats sends them as the seat's), each key at most once a minute and one line every 5 s.
     private readonly List<string> _said = new();
+    private readonly List<string> _saidKeys = new();
+    /// <summary>What each line of <see cref="Said"/> is about: its team's voice decides by it (<see cref="TeamVoice.RankOf"/>).</summary>
+    public IReadOnlyList<string> SaidKeys => _saidKeys;
     private readonly Dictionary<string, double> _saidAt = new();
     private double _lastSaid = -100;
     public IReadOnlyList<string> Said => _said;
@@ -776,6 +782,7 @@ public sealed partial class UtilityBrain : IBrain
         _saidAt[key] = o.Time;
         _lastSaid = o.Time;
         _said.Add(language == "en" ? en : fr);
+        _saidKeys.Add(key);
         _saidUrgent.Add(answer || key.StartsWith("focus", StringComparison.Ordinal) || key.StartsWith("plan-defend", StringComparison.Ordinal));
     }
 
@@ -1035,10 +1042,12 @@ public sealed partial class UtilityBrain : IBrain
         o.PersonThreat = Tuning.PersonThreat;
         o.PersonBurst = Tuning.PersonBurst;
         Mistakes(o);
-        _crash = CrashWanted(o);
+        if (Minded(o)) o.Mind!.See(o);
+        _crash = CrashWanted(o) || (Shoving(o) && (!o.Self.UsesMana || o.Self.Unit.Mana >= 0.3 * o.Self.Unit.MaxMana));
         CloseEngagement(o);
         _tether = null;
         _said.Clear();
+        _saidKeys.Clear();
         _saidUrgent.Clear();
         _summonerNotes.Clear();
         _marks.Clear();
@@ -1090,6 +1099,7 @@ public sealed partial class UtilityBrain : IBrain
         Toggle(o, acts);
         if (PlaceWard(o, acts)) return;
         WatchMissing(o);
+        if (LeaveBoss(o, acts)) return;
         if (Turrets(o, acts)) return;
         if (Skyfall(o, acts)) return;
         if (Paranoia(o, acts)) return;
@@ -1223,14 +1233,17 @@ public sealed partial class UtilityBrain : IBrain
         // Amber Classic (owner, 18 December 2026: pings, on the Crystal Scar too): a person's ping takes the two nearest bots there.
         if (o.Map == CrystalScar && !o.Self.Casting && Heed(o, acts)) return;
         // NOT SUNDIAL (this port's rule): on the Crystal Scar a hurt bot with no enemy hero near takes a health relic within 1500.
-        if (o.Map is CrystalScar or Aram && !threatened && me.HealthFraction < 0.6 && !o.Self.Casting &&
-            o.Relics.Where(r => Distance(r.Position, me.Position) < 1500.0).OrderBy(r => Distance(r.Position, me.Position)).FirstOrDefault() is { } relic)
+        if (o.Map is CrystalScar or Aram && !o.Self.Casting && (Brawls(o) ? AbyssRelic(o) : WantsRelic(o, threatened)) is { } relic)
         {
             Task = "relic";
             Move(o, relic.Position, acts);
             return;
         }
-        if (o.Map == CrystalScar && o.Capture != 0)
+        if (o.Map == CrystalScar && Minded(o))
+        {
+            if (PlayPoint(o, acts)) return;
+        }
+        else if (o.Map == CrystalScar && o.Capture != 0)
         {
             if (o.Self.Casting)
             {
@@ -1331,6 +1344,17 @@ public sealed partial class UtilityBrain : IBrain
                         Move(o, Toward(boss.Position, o.OwnFountain, boss.AttackRange + boss.Radius + me.Radius + 300.0), acts);
                         return;
                     }
+                    // 1.0.0.150 (owner, 21 December 2026: the Twisted Treeline junglers): the Treeline has no buff to keep Smite for: it
+                    // finishes the biggest monster of a small camp whenever it kills it, not only the one under attack.
+                    if (Tt(o) && boss.Lane != o.DragonCamp && boss.Lane != o.BaronCamp &&
+                        o.Self.Summoners.FirstOrDefault(s => s.Name == "SummonerSmite" && s.Ready) is { } ready &&
+                        o.Monsters.Where(m => m.Lane == boss.Lane && !m.Dead && m.Targetable).OrderByDescending(m => m.Health).FirstOrDefault() is { } big &&
+                        big.Health is var left && left >= 250.0 && left <= 420.0 + 25.0 * me.Level &&
+                        Distance(me.Position, big.Position) <= ready.Range + big.Radius)
+                    {
+                        acts.Add(new BrainAction(BrainActionKind.Summoner, ready.Slot, big.Id, big.Position, big.Position));
+                        return;
+                    }
                     if (CastSummoners(o, acts) || CastSpells(o, acts, boss)) return;
                     Attack(o, boss.Id, boss.Position, acts);
                 }
@@ -1418,6 +1442,7 @@ public sealed partial class UtilityBrain : IBrain
         Task = _option.ToString().ToLowerInvariant();
         if (o.Time < _teleportUntil) return;
         if (CastSummoners(o, acts)) return;
+        if (AbyssExecute(o, acts)) return;
         // Amber Classic (bilan des bots du 17 décembre 2026: 25 deaths followed a potion drunk in place, 14 of the 36 deaths outnumbered):
         // outnumbered (more enemy heroes than its side within 1200) or under a threat that outweighs its health, it drinks on its way home:
         // the potion goes out with the retreat's move in the same decision (unless the hero it is killing is nearly dead).
@@ -1432,6 +1457,7 @@ public sealed partial class UtilityBrain : IBrain
             Task = _option.ToString().ToLowerInvariant();
         }
         else if (Drink(o, acts)) return;
+        if (MindJoin(o, acts)) return;
         if (Hunt(o, acts)) { if (Task != "brush") Task = "hunt"; return; }
         if (o.Self.AttackWindup && _option != Option.Retreat) return;
         // A defender coming back to its post from behind takes a ready last hit on the way.
@@ -1661,7 +1687,8 @@ public sealed partial class UtilityBrain : IBrain
         if (_rest == Rest.Healing)
         {
             if (!home) _rest = Rest.Lane;
-            else if ((hp >= 0.92 && mana >= 0.8) || o.Time - _restSince > 20.0)
+            else if ((hp >= 0.92 && mana >= 0.8) || o.Time - _restSince > 20.0 ||
+                     (hp >= 0.6 && Minded(o) && (o.Mind!.AllHome || Guards(o)) && o.Mind.OrdersOf(me.Id).Kind == TeamMind.Errand.Defend))
             {
                 _rest = Rest.Lane;
                 _lastTrip = o.Time;
@@ -1687,6 +1714,9 @@ public sealed partial class UtilityBrain : IBrain
         // laner that spends most of its recent time backing off (8 s of the last 20) below 55% goes home to heal and shop.
         else if (!o.Jungler && o.Lanes.Count == 3 && InLaningPhase(o) && _retreatHeat >= 8.0)
             healAt = 0.55;
+        // The lane phase over, a bot too hurt for the team's sieges and fights (0.4, as the team's mind counts it) goes home at once rather than
+        // hang about its lane until it is under 30%.
+        else if (Minded(o) && !o.Mind!.Laning && o.Map != CrystalScar) healAt = 0.4;
         // An objective trip waits for no mana trip; a lost turret defence commits to the ordinary trip home.
         // Sundial RiftPolicy::sustain: a shopping trip with 1300 gold and a purchase to make, 35 s after the last trip (not on an
         // objective trip, nor holding Baron's buff).
@@ -1709,6 +1739,7 @@ public sealed partial class UtilityBrain : IBrain
         // Amber Classic (owner, 18 December 2026: "crash the wave with their spells when nobody is around, then back"): the wave it
         // crashed is gone (no enemy minion of its lane within 1200): home now.
         if (Crashed(o)) shopping = true;
+        if (o.Time - _campHeal < 0.5 && !o.Enemies.Any(e => !e.Dead && Distance(e.Position, me.Position) < 1400.0)) shopping = true;
         // Amber Classic (owner, 18 December 2026: "smart reset"): a fight won in the last 15 s with nobody within 1600, a bot under 40% goes
         // home now (the healthy ones press, the push rules).
         if (o.Time - _wonAt < 15.0 && hp < 0.4 && !o.Enemies.Any(e => !e.Dead && Distance(e.Position, me.Position) < 1600.0)) shopping = true;
@@ -1723,6 +1754,21 @@ public sealed partial class UtilityBrain : IBrain
             o.Enemies.Any(e => !e.Dead && Distance(e.Position, mate.Position) < 1000.0);
         // Game 625 at 24:30: no shopping trip in a siege (Sieging: an enemy turret with its side's wave at it, over half health).
         if (shopping && !outOfMana && Sieging(o)) shopping = false;
+        // Nor on the way to a structure or a boss the team goes for: the gold is as good after it.
+        if (shopping && !outOfMana && hp >= 0.4 && Minded(o) && _errand.Kind is TeamMind.Errand.Press or TeamMind.Errand.Boss &&
+            Distance(_errand.At, me.Position) < 4000.0) shopping = false;
+        // Nor in the seconds a won fight has bought, nor as the team turns from one siege to the next: two dead, a turret at hand, and two of
+        // four went home in full health to spend their gold.
+        if (Minded(o) && _errand.Kind is TeamMind.Errand.Press or TeamMind.Errand.Boss) _siegedAt = o.Time;
+        if (shopping && !outOfMana && hp >= 0.4 && Minded(o) && o.Lanes.Count == 3 && !o.Mind!.Laning &&
+            (o.Mind.Lead > 0 && o.Mind.Window > 8.0 || o.Time - _siegedAt < 6.0)) shopping = false;
+        // 1.0.0.150 (22 December 2026): the whole Treeline team called to its open base: a Recall is sooner there than the walk from the far side
+        // (Ryze stood two minutes at their base while the three of them took his).
+        var called = Minded(o) && _errand.Kind == TeamMind.Errand.Defend && (o.Mind!.AllHome || Guards(o) && Distance(_errand.At, o.OwnFountain) < 4500.0) ||
+            Waved(o) && o.Lanes.Count == 3 && _errand.Why == "side" && Distance(_errand.At, o.OwnFountain) < 4500.0;
+        if (called && Distance(me.Position, _errand.At) > 5500.0 && !o.Enemies.Any(e => !e.Dead && Distance(e.Position, me.Position) < 1500.0)) shopping = true;
+        // Nor home at all from a nexus about to fall.
+        if (Minded(o) && _errand is { Kind: TeamMind.Errand.Press, Why: "end" } && Distance(_errand.At, me.Position) < 1800.0) (healAt, shopping) = (0.0, false);
         if (_rest == Rest.Lane && !home && (withdraw || hp < healAt || shopping) && !(partnerFighting && hp >= 0.35))
         {
             _events.Add(new TeamEvent("recall", 0, 0, me.Position));
@@ -1831,6 +1877,14 @@ public sealed partial class UtilityBrain : IBrain
         {
             _lane = o.LaneId;
             _role = o.LaneId;
+        }
+        // Past the lane phase the team's mind shares out the lanes (MindPlan).
+        if (Minded(o) && !o.Mind!.Laning)
+        {
+            o.LaneId = _lane;
+            o.Lane.Clear();
+            o.Lane.AddRange(o.Lanes[_lane]);
+            return;
         }
         var me = o.Self.Unit;
         var push = new[] { 0.0, 0.1, 0.0 };
@@ -1964,6 +2018,7 @@ public sealed partial class UtilityBrain : IBrain
     /// </summary>
     private void CoverTwoLanes(Observation o)
     {
+        if (Minded(o) && !o.Mind!.Laning) return;
         if (!Tt(o) || o.Jungler || !o.SideLanes.ContainsKey(0) || !o.SideLanes.ContainsKey(2) || !InLaningPhase(o))
         {
             _ttLane = -1;
@@ -2388,7 +2443,7 @@ public sealed partial class UtilityBrain : IBrain
             if (m.Team == me.Team || m.Dead || !m.Targetable || m.Lane != o.LaneId || !Hittable(o, m) ||
                 Distance(m.Position, me.Position) > me.AttackRange + me.Radius + m.Radius || LeavesWave(o, m))
                 continue;
-            if (LastHitNow(me, m) && !Slips(m.Id) && (kill is null || m.Health < kill.Health)) kill = m;
+            if (LastHitNow(me, m) && !Slips(m.Id) && (kill is null || LostSooner(m, kill))) kill = m;
         }
         if (kill is null)
         {
@@ -2398,7 +2453,7 @@ public sealed partial class UtilityBrain : IBrain
             {
                 if (m.Team == me.Team || m.Dead || !m.Targetable || m.Lane != o.LaneId || !Hittable(o, m) || LeavesWave(o, m)) continue;
                 var d = Distance(m.Position, me.Position);
-                if (d > me.AttackRange + me.Radius + m.Radius + LastHitWalk || m.HealthAtAttack > Hit(me, m)) continue;
+                if (d > me.AttackRange + me.Radius + m.Radius + LastHitWalk || !LastHitNow(me, m) || Slips(m.Id)) continue;
                 var spot = Toward(m.Position, me.Position, me.AttackRange + me.Radius + m.Radius - 30.0);
                 if (o.Enemies.Any(e => !e.Dead && Distance(e.Position, spot) < e.AttackRange + e.Radius + me.Radius + 100.0)) continue;
                 if (soon is null || m.Health < soon.Health) soon = m;
@@ -2646,7 +2701,7 @@ public sealed partial class UtilityBrain : IBrain
         }
         // An all-in under way is kept while its hero stays in reach and it is not outnumbered (one dropped halfway kills nobody).
         // Team play (owner, 17 December 2026): an ally fighting an enemy hero within 2000 is joined when its side would match theirs.
-        if (hp >= 0.5 && !aggro && !Heimer(o) && !UnderEnemyTurret(o, me.Position, 0.0))
+        if (hp >= 0.5 && !aggro && !Heimer(o) && !UnderEnemyTurret(o, me.Position, 0.0) && !Minded(o))
             foreach (var ally in o.Allies)
             {
                 if (ally.Dead || Distance(ally.Position, me.Position) > 2000.0) continue;
@@ -2744,6 +2799,7 @@ public sealed partial class UtilityBrain : IBrain
             _allinTarget = _turnOn;
             _scores[(int)Option.Retreat] = Math.Min(_scores[(int)Option.Retreat], 0.5);
         }
+        if (_turnOn == 0) MindFight(o, ref bestAllin, ref bestTrade);
         _scores[(int)Option.Allin] = bestAllin;
         _scores[(int)Option.Trade] = bestTrade;
 
@@ -2758,6 +2814,12 @@ public sealed partial class UtilityBrain : IBrain
         {
             if (s.Team == me.Team || s.Dead || s.Guardian || (!s.Targetable && !lateReach) || (s.RoleLane >= 0 && s.RoleLane != o.LaneId && !lateReach)) continue;
             if (Distance(s.Position, me.Position) > (lateReach ? 4500.0 : 2000.0)) continue;
+            // 1.0.0.150 (owner, 22 December 2026): the team goes for one structure. Each bot took the nearest one, and three of them stood 80 s
+            // in the jungle at the same distance from two turrets, a step to one, a step to the other.
+            if (Minded(o) && !o.Mind!.Laning && (_errand.Kind == TeamMind.Errand.Press ? s.Id != _errand.Target
+                    : s.RoleLane >= 0 ? s.RoleLane != o.LaneId || Distance(s.Position, me.Position) > 2000.0 : Distance(s.Position, me.Position) > 2000.0)) continue;
+            // It is ahead of its team: it waits for them short of the structure.
+            if (Minded(o) && _errand.Kind == TeamMind.Errand.Press && s.Id == _errand.Target && Progress(o, s.Position) > _errand.Depth) continue;
             var under = o.Minions.Count(m => m.Team == me.Team && !m.Dead && Distance(m.Position, s.Position) < s.AttackRange + 150.0);
             var defenders = o.Enemies.Count(e => !e.Dead && Distance(e.Position, s.Position) < 1500.0);
             var attackers = 1 + o.Allies.Count(a => !a.Dead && Distance(a.Position, s.Position) < 1500.0);
@@ -2783,7 +2845,11 @@ public sealed partial class UtilityBrain : IBrain
             if (s.Kind == UnitKind.Turret && !dive && s.Targetable && o.EnemiesDead >= 1 && defenders == 0 && hp >= 0.5 &&
                 (under >= 1 || TurretFalls(o, s, attackers)))
                 dive = true;
+            if (!dive && s.Targetable && MindPresses(o, s, attackers, defenders, under)) dive = true;
             if (!dive && Stalled(o) && group >= GroupSize(o) && group >= defenders && hp >= 0.5) dive = true;
+            // 1.0.0.150 (22 December 2026): two enemies dead, a stalled group or three of them at twenty minutes are no shield: with none of its
+            // minions there the turret shoots the heroes, so it is struck only if it falls first.
+            if (Minded(o) && s.Kind == UnitKind.Turret && under == 0 && (dive || opening) && !TurretFalls(o, s, attackers)) dive = opening = false;
             // Amber Classic (owner, 18 December 2026, Twisted Treeline: "Ryze and Skarner go forward and back, they don't crush the wave that
             // would take them to the turret / nexus"): an enemy wave in front of the structure (within its reach + 700, and 1600 of the bot)
             // is cleared before a dive without minions, so its own wave comes up to tank.
@@ -2828,7 +2894,7 @@ public sealed partial class UtilityBrain : IBrain
         _scores[(int)Option.Group] = 0.3;
     }
 
-    private bool Resting(Observation o) => o.Time >= _tradeUntil && o.Time < _tradeRest;
+    private bool Resting(Observation o) => !Brawls(o) && o.Time >= _tradeUntil && o.Time < _tradeRest;
 
     /// <summary>The lengths of this trade and of the pause after it, its own each time, from a temper fixed all game.</summary>
     private void BeginTrade(Observation o)
@@ -3661,7 +3727,11 @@ public sealed partial class UtilityBrain : IBrain
                     continue;
                 if (hero && slot == Ultimate && _option != Option.Allin && target.HealthFraction >= Tuning.UltBelow &&
                     o.Enemies.Count(e => !e.Dead && Distance(e.Position, target.Position) < 500.0) < 2) continue;
-                if (dash && !(hero && _option == Option.Allin && (target.HealthFraction < 0.5 || s.Effect.Hold >= OpenerHold) &&
+                // 1.0.0.150: a jungler's damaging dash hits its camp's monster (Jarvan IV, Jax, Xin Zhao, Lee Sin took theirs at level one and
+                // never used it on a camp), with no enemy hero seen within 1800.
+                var campDash = monster is not null && o.Jungler && s.Facts.Damage > 0.0 && slot != Ultimate &&
+                    !o.Enemies.Any(e => !e.Dead && Distance(e.Position, me.Position) < 1800.0);
+                if (dash && !campDash && !(hero && _option == Option.Allin && (target.HealthFraction < 0.5 || s.Effect.Hold >= OpenerHold) &&
                         !UnderEnemyTurret(o, target.Position, 0.0))) continue;
                 if (s.Name.Equals("Expunge", StringComparison.OrdinalIgnoreCase) && !ExpungeNow(o, s)) continue;
                 // Amber Classic (owner, 18 December 2026: "check every spell of that kind, every champion"): a spell whose data does not
@@ -4410,7 +4480,8 @@ public sealed partial class UtilityBrain : IBrain
                 if (throwKey is not null)
                     _aimed[s.Slot] = (throwKey, target.Id, o.Time + s.CastTime + Distance(me.Position, aim) / Math.Max(1.0, s.MissileSpeed) + 0.5);
                 var reach = Distance(me.Position, aim);
-                if (reach > range + (s.Targeting is Area or Location ? s.Radius : target.Radius)) return null;
+                // 1.0.0.150 (22 December 2026): a line missile strikes as its head passes the unit's centre, and nothing past its range.
+                if (reach > range + (s.Targeting is Area or Location ? s.Radius : leads && s.LineWidth > 0.0 ? 0.0 : target.Radius)) return null;
                 if (s.Targeting is Cone or Direction or UnitOrLocation && s.LineWidth > 0.0 && leads && !Pierces.Contains(s.Name) &&
                     Blocked(o, me.Position, aim, s.LineWidth))
                     return null;
@@ -4732,10 +4803,15 @@ public sealed partial class UtilityBrain : IBrain
                 if (Progress(o, edge) <= 0.65) stand = edge;
             }
         }
+        // As deep as the team's mind says it is safe with the enemies it sees.
+        if (Minded(o) && _errand.Kind is TeamMind.Errand.Lane or TeamMind.Errand.Press && Progress(o, stand) > _errand.Depth) stand = LanePoint(o, _errand.Depth);
+        // Called to a defence: by the place it was given, not where its minions stand.
+        if (Guards(o) && Distance(stand, _errand.At) > 700.0) stand = _errand.At;
+        if (Brawls(o)) stand = AbyssStand(o, front);
         // A hurt bot holds where it would not back off again.
         bool BacksOff(Position2 p) => Threat(o, p, 0) >= 1.3 * me.Health ||
             (hp < 0.35 && o.Enemies.Any(e => !e.Dead && Distance(e.Position, p) < 1400.0));
-        if (hp < Tuning.ThreatHealth)
+        if (hp < Tuning.ThreatHealth && !Brawls(o))
         {
             var step = 150.0 / LaneLength(o);
             var steps = 0;
@@ -4751,16 +4827,23 @@ public sealed partial class UtilityBrain : IBrain
         if (_option is Option.Group or Option.Farm && (o.Lanes.Count == 3 || o.Map is CrystalScar or Aram))
         {
             var spaced = Apart(o, stand);
-            if (!(hp < Tuning.ThreatHealth && BacksOff(spaced))) stand = spaced;
+            if (Brawls(o) || !(hp < Tuning.ThreatHealth && BacksOff(spaced))) stand = spaced;
         }
         // Amber Classic (bots-report review: group/retreat switches in every game, 392 in game 579): for 3 s after a retreat the group or farm
         // spot is no further forward than where it stands.
-        if (_option is Option.Group or Option.Farm && o.Time - _retreatEnded < 3.0 &&
+        if (!Brawls(o) && _option is Option.Group or Option.Farm && o.Time - _retreatEnded < 3.0 &&
             Distance(stand, o.EnemyFountain) < Distance(me.Position, o.EnemyFountain))
             stand = me.Position;
         // Heimerdinger holds by his turrets, 250 behind their middle on his fountain's side, when they stand within 1500 of his spot.
         if (_option is Option.Group or Option.Farm && Heimer(o) && TurretNest(o) is { } nest && Distance(nest, stand) < 1500.0)
             stand = Toward(nest, o.OwnFountain, 250.0);
+        // The short way to it, and no wave on the way.
+        if (Guards(o) && _option is not (Option.Retreat or Option.Allin or Option.Trade) && Distance(_errand.At, me.Position) > 1200.0)
+        {
+            Task = "to-defend";
+            Move(o, _errand.At, acts);
+            return;
+        }
         switch (_option)
         {
             case Option.Retreat:
@@ -4769,6 +4852,7 @@ public sealed partial class UtilityBrain : IBrain
                 // J4 level 2 when I hit 5"): in the laning phase, a retreat that is not about its life stops at the edge of the wave's
                 // experience (1250, here 1100) out of the enemy heroes' reach, rather than walking on toward its fountain.
                 if (Bait(o, acts)) break;
+                if (RetreatWhy is not ("mobbed" or "") && MindFlee(o, acts)) break;
                 if (XpHold(o) is { } edge)
                 {
                     if (Distance(edge, me.Position) > 80.0) MoveOnLane(o, edge, acts);
@@ -4799,7 +4883,15 @@ public sealed partial class UtilityBrain : IBrain
                             else Say(o, "push-tower", "On prend la tour, on reste ensemble", "Taking the tower, stay grouped", 90.0);
                         }
                         // Out of sight (the base's inner structures): it walks there first.
-                        if (s.Targetable) Attack(o, s.Id, s.Position, acts);
+                        // 1.0.0.150 (22 December 2026): so for any structure out of sight: an attack on it is no order, and three bots stood 16 s
+                        // on one spot between two lanes. They come to it by its lane, to where they see it from outside its reach: straight for it, the edge
+                        // of that reach was a jungle wall, and four of them stood behind it for eighty seconds.
+                        if (Minded(o) && !s.Visible && s.RoleLane >= 0 && s.RoleLane == o.LaneId && Distance(s.Position, me.Position) > s.AttackRange)
+                        {
+                            var before = LanePoint(o, Progress(o, s.Position) - (s.AttackRange + s.Radius + me.Radius + 250.0) / LaneLength(o));
+                            Move(o, Distance(before, me.Position) > 200.0 ? before : s.Position, acts, avoidTurrets: Distance(before, me.Position) > 200.0);
+                        }
+                        else if (s.Targetable) Attack(o, s.Id, s.Position, acts);
                         else Move(o, Toward(s.Position, me.Position, s.Radius + 300.0), acts);
                     }
                 break;
@@ -4807,6 +4899,14 @@ public sealed partial class UtilityBrain : IBrain
                 Farm(o, stand, acts);
                 break;
             case Option.Group:
+                // Far from the structure the team goes for, with no wave at hand: the short way there, not the length of a lane.
+                if (Minded(o) && _errand.Kind == TeamMind.Errand.Press && Distance(_errand.At, me.Position) > 3000.0 &&
+                    !o.Minions.Any(m => m.Team != me.Team && !m.Dead && m.Targetable && Distance(m.Position, me.Position) < 900.0))
+                {
+                    Move(o, Progress(o, _errand.At) > _errand.Depth ? LanePoint(o, _errand.Depth) : Toward(_errand.At, me.Position, 1800.0), acts);
+                    Task = "to-siege";
+                    break;
+                }
                 // Amber Classic (game 569: 57 to 119 lane minions in 42 minutes, about 1000 s a bot spent waiting): from 20 minutes, with
                 // no enemy hero within 2500, it takes the nearest enemy wave it sees within 3500, out of the turrets' reach.
                 if ((o.Time >= 1200.0 || (o.Lanes.Count == 3 && !InLaningPhase(o))) && LateWave(o) is { } wave)
@@ -5011,7 +5111,7 @@ public sealed partial class UtilityBrain : IBrain
             if (m.Team == me.Team || m.Dead || !m.Targetable || UnderEnemyTurret(o, m.Position, 0.0) || Exposed(o, m.Position)) continue;
             if (Distance(m.Position, me.Position) > 3500.0 || BehindTheirTurret(o, m)) continue;
             // The team's plan keeps it on the group's lane.
-            if (_plan != Plan.None && m.Lane >= 0 && m.Lane != o.LaneId) continue;
+            if ((_plan != Plan.None || Waved(o)) && m.Lane >= 0 && m.Lane != o.LaneId || TooDeep(o, m)) continue;
             if (best is null || Distance(m.Position, me.Position) < Distance(best.Position, me.Position)) best = m;
         }
         _lateWave = best?.Id ?? 0;
@@ -5030,39 +5130,138 @@ public sealed partial class UtilityBrain : IBrain
             Hold(o, KeepOutOfTurrets(o, LanePoint(o, foremost - WaveStandoff / LaneLength(o))), acts);
             return;
         }
+        // 1.0.0.150 (owner, 21 December 2026: smarter bots): on five bot matches more than a quarter of the minions lost near a laner had been
+        // struck by it a moment too early: its next swing came after they were dead. It looks one swing ahead: it does not strike a minion
+        // while the swing would leave this one, or another in reach, to die before the next.
         UnitView? kill = null, weakest = null, next = null;
+        var wait = Math.Max(0.0, o.Self.AttackWait);
+        var period = me.AttackPeriod > 0.05 ? me.AttackPeriod : 1.5;
+        UnitView? later = null;
+        double nextStart = double.MaxValue, laterStart = double.MaxValue;
         foreach (var m in o.Minions)
         {
             if (m.Team == me.Team || m.Dead || !m.Targetable || m.Lane != o.LaneId || !Hittable(o, m) ||
-                LeavesWave(o, m)) continue;
-            var d = Distance(m.Position, me.Position);
-            var hit = Hit(me, m);
-            if (d <= me.AttackRange + me.Radius + m.Radius + LastHitWalk && m.HealthAtAttack <= LastHitSoon * hit &&
-                (next is null || m.Health < next.Health))
-                next = m;
-            if (d > me.AttackRange + me.Radius + m.Radius + 300.0) continue;
+                LeavesWave(o, m) || TooDeep(o, m)) continue;
+            var gap = Distance(m.Position, me.Position) - me.AttackRange - me.Radius - m.Radius;
+            if (gap > LastHitWalk) continue;
+            var slips = Slips(m.Id);
             // Amber Classic (owner, 18 December 2026: farming): a last hit is swung only from within reach (+50); one further away is walked
             // to as the next (the forecast counts the wind-up and the flight, not a walk, so it died on the way).
-            if (d <= me.AttackRange + me.Radius + m.Radius + 50.0 && LastHitNow(me, m) && (kill is null || m.Health < kill.Health)) kill = m;
-            if (weakest is null || m.Health < weakest.Health) weakest = m;
+            if (!slips && gap <= 50.0 && wait <= SwingReady && LastHitNow(me, m) && (kill is null || LostSooner(m, kill))) kill = m;
+            // A minion it does not follow well (LastHitSlip) neither holds its swing back nor is waited for, and is let go at its last hit.
+            if (slips && m.HealthAtAttack <= Hit(me, m)) continue;
+            if (!slips && LastHitStart(me, m, wait) is { } start)
+            {
+                if (start < nextStart && (start <= WaitForHit || m.HealthAt(wait + period + m.LandsIn) <= 0.0)) (next, nextStart) = (m, start);
+                if (start < laterStart) (later, laterStart) = (m, start);
+            }
+            if (gap > 300.0) continue;
+            var left = m.HealthAt(wait + period + m.LandsIn) - Hit(me, m);
+            if ((slips || left > 0.0) && (weakest is null || m.Health < weakest.Health)) weakest = m;
         }
         var heroesNear = o.Enemies.Any(e => !e.Dead && Distance(e.Position, me.Position) < 800.0);
-        if (kill is not null) Orbwalk(o, kill, acts);
-        else if (next is not null)
+        if (Shoving(o) && _call.Stance is TeamMind.Stance.None or TeamMind.Stance.Engage or TeamMind.Stance.Even)
         {
+            heroesNear = false;
+            if (kill is null && weakest is not null && nextStart > 0.25) next = later = null;
+        }
+        if (kill is not null) Orbwalk(o, kill, acts);
+        else if (next is not null || ((weakest is null || heroesNear) && later is not null))
+        {
+            // With nothing else worth a swing it waits for the soonest one, however far off.
+            if (next is null) (next, nextStart) = (later!, laterStart);
             var reach = me.AttackRange + me.Radius + next.Radius;
-            if (Distance(next.Position, me.Position) > reach - 40.0)
+            if (Distance(next.Position, me.Position) > reach - 10.0)
                 Hold(o, KeepOutOfTurrets(o, Toward(next.Position, me.Position, reach - 60.0)), acts);
-            else if (_attacking == 0 || o.Minions.All(m => m.Id != _attacking)) Hold(o, me.Position, acts);
+            else StandReady(o, nextStart, acts);
         }
         else if (weakest is not null && !heroesNear) Orbwalk(o, weakest, acts);
         else if (!heroesNear && o.Minions.Where(m => m.Team != me.Team && !m.Dead && m.Targetable && m.Lane == o.LaneId && Hittable(o, m) &&
-                     !LeavesWave(o, m)).OrderBy(m => Distance(m.Position, me.Position)).FirstOrDefault() is { } wave &&
+                     !LeavesWave(o, m) && !TooDeep(o, m)).OrderBy(m => Distance(m.Position, me.Position)).FirstOrDefault() is { } wave &&
                  Distance(wave.Position, me.Position) > me.AttackRange + me.Radius + wave.Radius + 300.0)
             // A wave out of reach (Farm starts at 1600 now): it walks up to it rather than holding back.
             Hold(o, KeepOutOfTurrets(o, Toward(wave.Position, me.Position, me.AttackRange + me.Radius + wave.Radius)), acts);
         else if (_attacking == 0 || o.Minions.All(m => m.Id != _attacking)) Hold(o, KeepOutOfTurrets(o, stand), acts);
     }
+
+    /// <summary>
+    /// 1.0.0.150 (owner, 21 December 2026: junglers struggling): a champion standing idle near the Dragon, Baron or Vilemaw strikes it on its
+    /// own (the idle scan takes any enemy in acquisition range), and a Warwick waiting beside the Dragon died to it alone at six minutes.
+    /// Fighting one it is on no trip for, above 70% of its health and with no ally on it, the bot walks away towards its side.
+    /// </summary>
+    private bool LeaveBoss(Observation o, List<BrainAction> acts)
+    {
+        var me = o.Self.Unit;
+        if (me.Dead || o.Self.Casting || o.Allies.Any(a => a.Player)) return false;
+        var rift = o.Lanes.Count == 3;
+        var dragon = o.DragonCamp >= 0 ? o.DragonCamp : rift ? 6 : -1;
+        var baron = o.BaronCamp >= 0 ? o.BaronCamp : rift ? 12 : -1;
+        var boss = o.Monsters.FirstOrDefault(m => !m.Dead && m.Lane >= 0 && (m.Lane == dragon || m.Lane == baron) && m.Lane != _camp &&
+            m.Id != _attacking && m.Health > 0.7 * m.MaxHealth && (me.AttackTarget == m.Id || m.AttackTarget == me.Id) && Distance(m.Position, me.Position) < 1200.0);
+        if (boss is null || o.Allies.Any(a => !a.Dead && a.AttackTarget == boss.Id) ||
+            o.Enemies.Any(e => !e.Dead && Distance(e.Position, me.Position) < 900.0)) return false;
+        Task = "leave-boss";
+        MoveOnLane(o, Toward(me.Position, o.OwnFountain, 1000.0), acts);
+        return true;
+    }
+
+    /// <summary>A swing is as good as ready; a minion due within this time is waited for.</summary>
+    private const double SwingReady = 0.15, WaitForHit = 0.5;
+
+    /// <summary>Of two minions a swing kills now, the one that would be lost first; the weaker when neither dies soon.</summary>
+    private static bool LostSooner(UnitView a, UnitView b)
+    {
+        double Death(UnitView m)
+        {
+            var health = m.Health;
+            foreach (var (at, damage) in m.Incoming)
+                if ((health -= damage) <= 0.0) return at;
+            return double.MaxValue;
+        }
+        double x = Death(a), y = Death(b);
+        return x == y ? a.Health < b.Health : x < y;
+    }
+
+    /// <summary>In how many seconds a swing at the minion would be its last hit (0: now), or null when its forecast shows no such moment.</summary>
+    private static double? LastHitStart(UnitView me, UnitView m, double wait)
+    {
+        var hit = Hit(me, m);
+        var lands = wait + m.LandsIn;
+        var health = m.HealthAt(lands);
+        if (health <= 0.0) return null;
+        if (health <= hit) return wait;
+        foreach (var (at, damage) in m.Incoming)
+        {
+            if (at <= lands) continue;
+            health -= damage;
+            if (health <= 0.0) return null;
+            if (health <= hit) return at - m.LandsIn;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Waiting in reach for a minion to come down to its last hit: a champion left on its target, or standing idle, swings on its own, and
+    /// that swing is the one it lacks a moment later. It presses stop, as a player does; with a hero near and time left it steps aside.
+    /// </summary>
+    private void StandReady(Observation o, double start, List<BrainAction> acts)
+    {
+        var me = o.Self.Unit;
+        if (o.Self.AttackWindup) return;
+        if (start > 0.8 && o.Enemies.Any(e => !e.Dead && Distance(e.Position, me.Position) < 1600.0))
+        {
+            Hold(o, me.Position, acts);
+            return;
+        }
+        if (me.AttackTarget == 0 && me.Path.Count == 0) return;
+        if (o.Time - _stoodAt < 0.3) return;
+        _stoodAt = o.Time;
+        _attacking = 0;
+        _goal = null;
+        acts.Add(BrainAction.Stop(me.Position));
+    }
+
+    private double _stoodAt = -100.0;
 
     /// <summary>An enemy wave it would face alone and that would cost it too much.</summary>
     private static bool Outwaved(Observation o)
@@ -5142,6 +5341,35 @@ public sealed partial class UtilityBrain : IBrain
         return damage * health >= boss.Health * cost * (underway ? 0.75 : 1.0);
     }
 
+    /// <summary>
+    /// The health relic to take now, or null. With no enemy hero within 900: under 60% of its health, within 1500 (ARAM, 1.0.0.150, owner,
+    /// 21 December 2026: 75%, or short of mana, within 2000: nobody goes home there). ARAM too: under half its health with an enemy near, one
+    /// it reaches well before any of them. Never under an enemy turret; left to a teammate worse off and no farther from it.
+    /// </summary>
+    private static UnitView? WantsRelic(Observation o, bool threatened)
+    {
+        var me = o.Self.Unit;
+        var aram = o.Map == Aram;
+        if (o.Relics.Count == 0 || (threatened && !aram)) return null;
+        var thirsty = aram && o.Self.UsesMana && me.MaxMana > 0.0 && me.Mana < 0.2 * me.MaxMana && me.HealthFraction < 0.9;
+        if (!(me.HealthFraction < (threatened ? 0.5 : aram ? 0.75 : 0.6) || (thirsty && !threatened))) return null;
+        UnitView? best = null;
+        var reach = threatened ? 1000.0 : aram ? 2000.0 : 1500.0;
+        foreach (var r in o.Relics)
+        {
+            var d = Distance(r.Position, me.Position);
+            if (d >= reach) continue;
+            if (aram && (UnderEnemyTurret(o, r.Position, TurretMargin) ||
+                o.Enemies.Any(e => !e.Dead && Distance(e.Position, r.Position) < (threatened ? d + 300.0 : 700.0)) ||
+                o.Allies.Any(a => !a.Dead && a.HealthFraction < me.HealthFraction && Distance(a.Position, r.Position) <= d + 200.0))) continue;
+            reach = d;
+            best = r;
+        }
+        return best;
+    }
+
+    private const int TreelineDragonLevel = 6;
+
     private bool Neutral(Observation o, out NeutralTrip trip)
     {
         trip = default;
@@ -5218,6 +5446,10 @@ public sealed partial class UtilityBrain : IBrain
             var isBaron = objective == baron;
             var site = o.Camps.FirstOrDefault(c => c.Index == objective);
             if (site is null) continue;
+            // 1.0.0.150 (owner, 22 December 2026): the team's mind calls Dragon and Baron (three bots left a turret at 700 health for one).
+            // A person's call still counts.
+            if (Minded(o) && !(_errand.Kind == TeamMind.Errand.Boss && _errand.Target == objective) &&
+                !(o.Allies.Any(a => a.Player) && _callHeld.TryGetValue(objective, out var asking) && o.Time < asking)) continue;
             // Amber Classic (owner, 18 December 2026: "Renekton calls Dragon, the Dragon was dead"): a Dragon or Baron known to be down
             // (its kill is announced to both teams) is no trip until 30 s before it comes back.
             if (site.DownUntil > o.Time + 30.0) continue;
@@ -5275,6 +5507,10 @@ public sealed partial class UtilityBrain : IBrain
             // Amber Classic (owner, 18 December 2026: "a Dragon call on the Twisted Treeline, two players should do"): two healthy there.
             if (!engaged && !committed && (healthy < (isBaron ? 4 : rift ? 3 : 2) || (isBaron && !ahead))) continue;
             if (alive < 2) continue;
+            // 1.0.0.150 (owner, 21 December 2026): on the Twisted Treeline a jungler neither leaves a camp it is clearing nor goes at a low level
+            // or hurt to call Dragon (Jarvan IV left golems at half health for it at level two, alone).
+            if (!isBaron && !engaged && !committed && Tt(o) && o.Jungler &&
+                (me.Level < TreelineDragonLevel || hp < 0.7 || Clearing(o, _camp, dragon, baron))) continue;
             // Dragon from a team level that outlasts it, while the top laner keeps its lane, and not in front of an enemy hero.
             if (!isBaron && !engaged && rift)
             {
@@ -5296,7 +5532,9 @@ public sealed partial class UtilityBrain : IBrain
                 break;
             }
         }
-        if (selected is null && o.Jungler && (rift || Tt(o)) && _plan == Plan.None) return Jungle(o, out trip);
+        if (selected is null && o.Jungler && (rift || Tt(o)) && (_plan == Plan.None || CampOnTheWay(o)) && !WaveCalls(o) &&
+            // Called by a person: it goes once the camp it is at is cleared.
+            !(Minded(o) && _errand.Kind == TeamMind.Errand.Come && !Clearing(o, _camp, dragon, baron))) return Jungle(o, out trip);
         if (selected is null) { _camp = 0; return false; }
         // Danger and stalled approaches end the attempt; the next waits a minute.
         var friends = 1 + o.Allies.Count(a => !a.Dead && Distance(a.Position, me.Position) < 1600.0);
@@ -5454,6 +5692,7 @@ public sealed partial class UtilityBrain : IBrain
 
     private bool InLaningPhase(Observation o)
     {
+        if (Minded(o)) return o.Mind!.Laning;
         var h = unchecked(o.Self.Unit.Id * 2654435761u);
         h ^= h >> 15;
         h = unchecked(h * 2246822519u);
@@ -5467,6 +5706,7 @@ public sealed partial class UtilityBrain : IBrain
     /// </summary>
     private bool LeavesWave(Observation o, UnitView m)
     {
+        if (Brawls(o) && _errand.Depth < 1.0 && Progress(o, m.Position) > _errand.Depth + 700.0 / LaneLength(o)) return true;
         if (o.Lanes.Count != 3 || m.Kind != UnitKind.Minion || m.Team == o.Self.Unit.Team) return false;
         // Amber Classic (owner, 18 December 2026): a support leaves the wave to its lane partner while the partner is near (1200), alive
         // and not recalling; alone it farms.
@@ -5645,18 +5885,36 @@ public sealed partial class UtilityBrain : IBrain
     private static double CampDamage(Observation o, int camp)
     {
         var me = o.Self.Unit;
-        var monsters = CampMonsters(camp).Select(m => m).ToList();
+        // 1.0.0.150: the game's own statistics when the camp has come up once, in the order the jungler attacks them.
+        var monsters = o.Camps.FirstOrDefault(c => c.Index == camp) is { Monsters.Count: > 0 } seen
+            ? (Tt(o) ? seen.Monsters.OrderByDescending(m => m.Ad * m.Hits / Math.Max(1.0, m.Hp * (100.0 + m.Armor))) : seen.Monsters.OrderByDescending(m => m.Hp))
+                .Select(m => (m.Hp, m.Ad, m.Armor, m.Hits)).ToList()
+            : CampMonsters(camp).ToList();
         if (monsters.Count == 0) return 0.0;
         var hp = monsters.Select(m => m.Hp).ToArray();
         var opening = o.Self.Spells.Where(s => s.Slot != Ultimate && s.Rank > 0 && s.Ready && (s.Flags & AffectEnemies) != 0).Sum(s => SpellHit(o, s));
         if (o.Self.Summoners.Any(s => s.Name == "SummonerSmite" && s.Ready)) opening += 420.0 + 25.0 * me.Level;
-        hp[0] = Math.Max(0.0, hp[0] - opening);
-        var speed = 0.68 * (1.0 + 0.03 * Math.Max(0, me.Level - 1));
+        var biggest = Array.IndexOf(hp, hp.Max());
+        hp[biggest] = Math.Max(0.0, hp[biggest] - opening);
+        var speed = me.AttackPeriod > 0.0 ? 1.0 / me.AttackPeriod : 0.68 * (1.0 + 0.03 * Math.Max(0, me.Level - 1));
+        // 1.0.0.150: and its spells again as they come back, as long as its mana pays for them.
+        double spells = 0.0, drain = 0.0;
+        foreach (var s in o.Self.Spells)
+        {
+            if (s.Slot == Ultimate || s.Rank == 0 || (s.Flags & AffectEnemies) == 0 || s.Rank1Cooldown <= 0.0 || SpellHit(o, s) <= 0.0) continue;
+            spells += SpellHit(o, s) / Math.Max(2.0, s.Rank1Cooldown);
+            drain += s.ManaCost / Math.Max(2.0, s.Rank1Cooldown);
+        }
+        if (o.Self.UsesMana && drain > 0.0)
+        {
+            var fight = hp.Sum() / Math.Max(1.0, Math.Max(1.0, me.AttackDamage) * speed + spells);
+            spells *= Math.Min(1.0, me.Mana / Math.Max(1.0, drain * fight));
+        }
         var taken = 0.0;
         var mitigation = 100.0 / (100.0 + Math.Max(0.0, me.Armor));
         for (var i = 0; i < monsters.Count; i++)
         {
-            var dps = Math.Max(1.0, me.AttackDamage) * speed * 100.0 / (100.0 + monsters[i].Armor);
+            var dps = Math.Max(1.0, me.AttackDamage) * speed * 100.0 / (100.0 + monsters[i].Armor) + spells;
             var seconds = hp[i] / dps;
             for (var j = i; j < monsters.Count; j++) taken += seconds * monsters[j].Ad * monsters[j].Hits * mitigation;
         }
@@ -5793,6 +6051,7 @@ public sealed partial class UtilityBrain : IBrain
         return chosen;
     }
 
+
     private bool Jungle(Observation o, out NeutralTrip trip)
     {
         trip = default;
@@ -5810,18 +6069,31 @@ public sealed partial class UtilityBrain : IBrain
             return best;
         }
         double Scout(int index) => BuffCamp(o, index) ? 250.0 : 650.0;
+        // 1.0.0.150 (owner, 21 December 2026: the Twisted Treeline junglers): a site is found empty in sight only. The new Twisted
+        // Treeline's golems stand behind a wall, 600 from the path beside them: walking past marked them empty all game.
+        bool AtSite(CampView c) => Distance(me.Position, c.Position) < Scout(c.Index) &&
+            (Distance(me.Position, c.Position) < 250.0 || OpenLine(o, me.Position, c.Position));
         // A site it stands at and finds empty is not scouted again for 45 s (after the first spawn and a second of sight).
         foreach (var c in o.Camps)
         {
             if (c.Index == dragon || c.Index == baron) continue;
             if (Monster(c.Index) is not null) { Mark(c.Index, 0.0); _campAlive.Add(c.Index); }
+            // 1.0.0.150: a camp whose fall its team saw is back at a known time.
+            else if (c.BackAt > 0.0)
+            {
+                if (Until(_checkedUntil, c.Index) != c.BackAt) Mark(c.Index, c.BackAt);
+                _campAlive.Remove(c.Index);
+            }
             // Amber Classic (owner, 17 December 2026, game 576: Lee Sin stood 16 s at the wraiths he had just cleared): a camp it saw
             // alive and sees empty from 1500 is cleared at once, whatever the clock (the spawn-time guard is for camps never seen).
             // Amber Classic (owner, 18 December 2026, game 602: Skarner had cleared everything and wandered between empty camps): a camp it
             // saw die is back after the map's respawn delay, as a player times it (it was taken for empty 45 s only, then scouted again).
-            else if (_campAlive.Remove(c.Index) && Distance(me.Position, c.Position) < 1500.0)
+            // (Without the game's camp statistics only: with them, the time above is exact, and a camp out of sight behind a wall stays up.)
+            else if (_campAlive.Remove(c.Index) && c.Monsters.Count == 0 && Distance(me.Position, c.Position) < 1500.0)
                 Mark(c.Index, o.Time + (c.RespawnDelay > 0.0 ? c.RespawnDelay : 45.0));
-            else if (Distance(me.Position, c.Position) < Scout(c.Index) && o.Time >= AllSpawned(o)) Mark(c.Index, o.Time + 45.0);
+            // (Not in the seconds after a known time: the monsters are coming up.)
+            else if (AtSite(c) && o.Time >= AllSpawned(o) && !(c.Monsters.Count > 0 && Math.Abs(o.Time - Until(_checkedUntil, c.Index)) < 2.0))
+                Mark(c.Index, o.Time + 45.0);
         }
         // Leave a contested camp before going on: a hero on it within 1200, or within 800 while it just lost health, is a 900 step away.
         foreach (var e in o.Enemies)
@@ -5846,7 +6118,8 @@ public sealed partial class UtilityBrain : IBrain
             Task = "escape";
             return true;
         }
-        if (o.Time >= JungleUntil)
+        // 1.0.0.150 (22 December 2026): the Treeline's camps come back in 50 s, a wave's worth each: with a team mind, taken all game.
+        if (o.Time >= JungleUntil && !(Tt(o) && Minded(o)))
         {
             if (_request is not null) { Say(o, "request-late", "Je suis avec l'equipe maintenant", "I'm with the team now", 20.0); _request = null; }
             _camp = 0;
@@ -5863,7 +6136,9 @@ public sealed partial class UtilityBrain : IBrain
             var opening = openingBuff != 0 ? openingBuff
                 : o.Camps.Where(c => c.Own && InnerCamp(o, c.Index)).OrderBy(c => Distance(c.Position, o.OwnFountain))
                     .Select(c => c.Index).DefaultIfEmpty(me.Team == Team.Order ? 4 : 7).First();
-            if (o.Camps.FirstOrDefault(c => c.Index == opening) is { } start && o.Time >= Until(_retryUntil, opening))
+            if (o.Camps.FirstOrDefault(c => c.Index == opening) is { } start && o.Time >= Until(_retryUntil, opening) &&
+                // 1.0.0.150: cleared before the others are up (the classic Twisted Treeline's come at 100 to 150 s): on to the next one.
+                !(Tt(o) && start.BackAt > 0.0))
             {
                 TellOpening(opening, start.Position);
                 _camp = opening;
@@ -5982,6 +6257,11 @@ public sealed partial class UtilityBrain : IBrain
                 Say(o, "request-far", "Trop loin, je suis de l'autre cote", "Too far, I'm on the other side", 20.0);
                 _request = null;
             }
+            else if (Minded(o) && o.Mind!.GankOdds(o, askedAt!.Value) < -0.3)
+            {
+                Say(o, "request-lost", "Ils sont trop forts la, je n'y vais pas", "We'd lose that fight, not coming", 20.0);
+                _request = null;
+            }
             else
             {
                 var at = askedAt!.Value;
@@ -6038,13 +6318,22 @@ public sealed partial class UtilityBrain : IBrain
         // The nearest own camp it may take: wolves or wraiths favoured before 160 s, then its buffs until 255 s; the one it is at kept.
         CampView? selected = clearing is { } routeCamp ? o.Camps.FirstOrDefault(c => c.Index == routeCamp) : null;
         var best = double.MaxValue;
+        // 1.0.0.150: on the Twisted Treeline, the camps it can clear with its health first (CampDamage); with none, the one that costs least.
+        bool Takes(CampView c) => c.Monsters.Count == 0 || active && c.Index == _camp || CampClearable(o, c.Index);
         foreach (var c in selected is null ? o.Camps : [])
         {
             // The Twisted Treeline's Lizard Elder stands between the two jungles: either team's jungler takes it.
             if (c.Index == dragon || c.Index == baron ||
                 (!c.Own && !(Tt(o) && BuffCamp(o, c.Index)) && !(_invading && c.Index == _camp))) continue;
-            if (o.Time < Until(_checkedUntil, c.Index) || o.Time < Until(_retryUntil, c.Index)) continue;
+            if (o.Time < Until(_retryUntil, c.Index)) continue;
+            // 1.0.0.150: a camp whose return is known is walked to in time for it: there at most CampEarly seconds before it.
+            var steps = c.Walk > 0.0 ? c.Walk : Distance(me.Position, c.Position);
+            var walk = steps / Math.Max(1.0, me.MoveSpeed);
+            var due = Until(_checkedUntil, c.Index) - o.Time;
+            if (due > (c.BackAt > 0.0 ? walk + CampEarly : 0.0)) continue;
+            var wait = Math.Max(0.0, due - walk);
             if (active && c.Index != _camp) continue;
+            if (Tt(o) && !Takes(c)) continue;
             // Amber Classic (game 553): a buff only from level three with 70% of its health (or with Smite ready from 55%); a lone
             // 1.0.0.132 jungler at level two lost both buffs. The camp it is already fighting is finished.
             var smiteReady = o.Self.Summoners.Any(s => s.Name == "SummonerSmite" && s.Ready);
@@ -6057,14 +6346,27 @@ public sealed partial class UtilityBrain : IBrain
             if (BuffCamp(o, c.Index) && !(active && c.Index == _camp) && !hurtBuff && !buffReady && !opens && !started) continue;
             var cross = BuffCamp(o, c.Index) && o.Time >= 160.0 && o.Time < 255.0;
             var inner = o.Time < 160.0 && (opens || (openingBuff == 0 && InnerCamp(o, c.Index)));
-            var d = Distance(me.Position, c.Position) - (c.Index == _camp ? 900.0 : 0.0) - (cross ? 7000.0 : inner ? 1000.0 : 0.0);
+            var d = steps + wait * me.MoveSpeed - (c.Index == _camp ? 900.0 : 0.0) - (cross ? 7000.0 : inner ? 1000.0 : 0.0);
             if (d < best) { best = d; selected = c; }
         }
+        if (selected is null && Tt(o) && hp >= 0.9)
+            selected = o.Camps.Where(c => c.Own && c.Index != dragon && c.Index != baron && !BuffCamp(o, c.Index) &&
+                    o.Time >= Until(_checkedUntil, c.Index) && o.Time >= Until(_retryUntil, c.Index))
+                .OrderBy(c => CampDamage(o, c.Index)).FirstOrDefault();
         if (selected is null && Invade(o, dragon, baron) is { } raid)
         {
             selected = raid;
             if (!_invading) Say(o, "invade", "Je vais dans leur jungle", "Going into their jungle", 60.0);
             _invading = true;
+        }
+        // 1.0.0.150: a camp is up on the Twisted Treeline but none it can clear with its health: it goes home for it below three quarters, and
+        // plays its lane above, rather than stand among the monsters.
+        if (selected is null && Tt(o) && o.Camps.Any(c => c.Own && c.Index != dragon && c.Index != baron && c.Monsters.Count > 0 &&
+                o.Time >= Until(_checkedUntil, c.Index) && o.Time >= Until(_retryUntil, c.Index)))
+        {
+            _camp = 0;
+            if (hp < 0.75) _campHeal = o.Time;
+            return false;
         }
         if (selected is null)
         {
@@ -6084,7 +6386,7 @@ public sealed partial class UtilityBrain : IBrain
         if (selected.Own) _invading = false;
         // Arrival with no visible monster after 8 s is a failed scout; a stalled trip (100 s) waits a minute.
         // Amber Classic: once every camp has spawned, two seconds at an empty site are enough (it was eight).
-        if (Monster(_camp) is null && Distance(me.Position, selected.Position) < Scout(_camp) &&
+        if (Monster(_camp) is null && AtSite(selected) && o.Time >= Until(_checkedUntil, _camp) + 2.0 &&
             o.Time - _campSince >= (o.Time >= AllSpawned(o) + 5.0 ? 2.0 : 8.0))
         {
             Mark(_camp, o.Time + 45.0);
@@ -6098,9 +6400,70 @@ public sealed partial class UtilityBrain : IBrain
             return false;
         }
         Task = "jungle";
-        trip = Monster(_camp) is { } monster && Distance(me.Position, monster.Position) < 1600.0
+        trip = (Tt(o) ? CampTarget(o, _camp) : Monster(_camp)) is { } monster && Distance(me.Position, monster.Position) < 1600.0
             ? new NeutralTrip(monster.Position, monster, 0)
             : new NeutralTrip(Apart(o, selected.Position), null, 0);
+        return true;
+    }
+
+    private double _campHeal = -100;
+
+    /// <summary>
+    /// 1.0.0.150 (owner, 21 December 2026): on the Twisted Treeline a jungler whose team groups on a lead or on the clock still takes its own
+    /// camps on the way (one it can clear, up, within 2500 of it on foot) while no enemy hero is seen near a teammate: from ten minutes on its
+    /// camps stood untaken. Not a push on numbers, with Baron's buff, a defence or a person's order.
+    /// </summary>
+    private bool CampOnTheWay(Observation o)
+    {
+        if (!Tt(o) || !o.Jungler || _plan != Plan.Group ||
+            (Minded(o) ? _errand.Kind != TeamMind.Errand.Lane : _planWhy is not ("lead" or "inhib" or "time"))) return false;
+        if (o.Enemies.Any(e => !e.Dead && (Distance(e.Position, o.Self.Unit.Position) < 1500.0 ||
+                o.Allies.Any(a => !a.Dead && Distance(e.Position, a.Position) < 1400.0)))) return false;
+        double Until(Dictionary<int, double> times, int camp) => times.TryGetValue(camp, out var t) ? t : 0.0;
+        return o.Camps.Any(c => c.Own && c.Index != o.DragonCamp && c.Index != o.BaronCamp && c.Walk is > 0.0 and < 2500.0 && o.Time >= c.BackAt &&
+            o.Time >= Until(_checkedUntil, c.Index) && o.Time >= Until(_retryUntil, c.Index) && CampClearable(o, c.Index));
+    }
+
+    /// <summary>
+    /// The lane phase over, the Treeline team sends its jungler to a wave that comes at our side with nobody else by it: three minions or more
+    /// take a turret down, a camp waits.
+    /// </summary>
+    private bool WaveCalls(Observation o) => Tt(o) && Minded(o) && !o.Mind!.Laning && _errand.Kind == TeamMind.Errand.Lane && Progress(o, _errand.At) < 0.45 &&
+        o.Minions.Count(m => !m.Dead && m.Team != o.Self.Unit.Team && Distance(m.Position, _errand.At) < 1200.0) >= 3 &&
+        !o.Allies.Any(a => !a.Dead && !a.Recalling && Distance(a.Position, _errand.At) < 1800.0);
+
+    /// <summary>How early the jungler comes to a camp whose return its team timed.</summary>
+    private const double CampEarly = 6.0;
+
+    /// <summary>
+    /// 1.0.0.150 (owner, 21 December 2026): the monster of a Twisted Treeline camp to hit now: the one whose death saves the most damage for
+    /// the time it takes (its damage a second over its health after armour), the one it is on kept, one out of reach behind the others later.
+    /// The biggest first left the three small wraiths hitting all along, and the jungler pushing against them to reach it.
+    /// </summary>
+    private static UnitView? CampTarget(Observation o, int camp)
+    {
+        var me = o.Self.Unit;
+        UnitView? best = null;
+        var bestValue = -1.0;
+        foreach (var m in o.Monsters)
+        {
+            if (m.Lane != camp || m.Dead || !m.Targetable) continue;
+            var value = Math.Max(1.0, m.AttackDamage) / (m.AttackPeriod > 0.0 ? m.AttackPeriod : 1.6) /
+                Math.Max(1.0, m.Health * (100.0 + Math.Max(0.0, m.Armor)) / 100.0);
+            if (m.Id == me.AttackTarget) value *= 1.5;
+            if (Distance(m.Position, me.Position) > me.AttackRange + me.Radius + m.Radius + 100.0) value *= 0.5;
+            if (value > bestValue) { bestValue = value; best = m; }
+        }
+        return best;
+    }
+
+    /// <summary>Walkable ground all along the segment, sampled every 50; true without the map's grid.</summary>
+    private static bool OpenLine(Observation o, Position2 from, Position2 to)
+    {
+        if (o.Walkable is not { } walkable) return true;
+        var steps = (int)(Distance(from, to) / 50.0);
+        for (var i = 1; i < steps; i++)
+            if (!walkable(new Position2(from.X + (to.X - from.X) * i / steps, from.Z + (to.Z - from.Z) * i / steps))) return false;
         return true;
     }
 

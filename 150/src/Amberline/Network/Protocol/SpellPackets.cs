@@ -143,14 +143,16 @@ public static class SpellPackets
     }
 
     /// <summary>Stock spellbook's SetAutocastSpellSlot: -1 restores
-    /// the default attack; ExtraSlots start at absolute slot 42.</summary>
-    public static PlaintextPacket SetAutoAttackSpellSlot(uint netId, int slot)
+    /// the default attack; ExtraSlots start at absolute slot 42. The 150 packet names a second slot, the critical attack's (Draven's
+    /// Spinning Axe: 44 and 46 in Riot's traffic); it is written after the first when it differs (Patch150Wire.SetAutocast).</summary>
+    public static PlaintextPacket SetAutoAttackSpellSlot(uint netId, int slot, int? criticalSlot = null)
     {
         if (slot is < -1 or >= 52) throw new ArgumentOutOfRangeException(nameof(slot));
         using var writer = ProtocolEncoding.Writer(6, out var stream);
         writer.Write((byte)0x22);
         writer.Write(netId);
         writer.Write(unchecked((byte)slot));
+        if (criticalSlot is { } critical && critical != slot) writer.Write(unchecked((byte)critical));
         writer.Flush();
         return Packet(stream, LeaguePacketReliability.Reliable, Hero(netId));
     }
@@ -396,7 +398,10 @@ public static class SpellPackets
     /// bit 0 picks the hard stop (which clears the lock flag and sets the
     /// stopped flag 8) over the track's own stop.
     /// Reconstruction: the mapping of the 126 flags is read from those routines, not from a 132 server: the 126 server always cleared the
-    /// lock (0x40), so bit 1 is always set, and bit 0 stands for 126's no-blend (0x200).
+    /// lock (0x40), so bit 1 is always set. Bit 0 is the unlock's Blend: Riot's 150/151 servers sent 3 for every script stop whose call
+    /// says Blend true or omits it (Riven 1505 of 1505, Ahri 832, Lee Sin 2498, the UnlockAnimation buff of Malzahar and Nocturne) and 2 for
+    /// Blend false (UFSlash 59, MaokaiUnstableGrowth 252, Pounce 742, CarpetBomb 114, BloodScent's "Run"). It was written inverted until then,
+    /// so a blended unlock cut the clip and a hard one faded it. The stops the server makes without a script keep the 2 they always had.
     /// <para>
     /// Patch 150: the packet (150 opcode 0x28) carries a NUL-terminated clip name after the flags byte. Riot's 150/151 servers leave it
     /// empty for an unlock and name the clip for a stop of one clip (replays of October and November 2012: Garen "Spell3", Warwick "Run",
@@ -411,7 +416,7 @@ public static class SpellPackets
         using var writer = ProtocolEncoding.Writer(6 + name.Length, out var stream);
         writer.Write((byte)0x2B);
         writer.Write(netId);
-        writer.Write((byte)(0x02 | (blend ? 0 : 0x01)));
+        writer.Write((byte)(0x02 | (blend ? 0x01 : 0)));
         writer.Write(Encoding.ASCII.GetBytes(name));
         writer.Flush();
         return Packet(stream, LeaguePacketReliability.Reliable, Hero(netId));
@@ -787,7 +792,9 @@ public static class SpellPackets
         writer.Write((float)point.Y);
         writer.Write((float)point.Z);
         writer.Flush();
-        return Packet(stream, LeaguePacketReliability.Reliable, false, Effect(missileNetId));
+        // Encrypted: the client's receive (0x7ae735) decrypts every packet of eight bytes or more (0x987a70). Sent in clear until 21 December 2026,
+        // these 21 bytes were garbage to it, so the axes turned on the server only and their model flew straight on.
+        return Packet(stream, LeaguePacketReliability.Reliable, Effect(missileNetId));
     }
 
     public static PlaintextPacket DestroyMissile(uint missileNetId)

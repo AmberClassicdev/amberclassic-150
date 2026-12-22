@@ -4,7 +4,7 @@
 -- Coefficient 1.05 = 0.7 * 1.5 agrees). Every unit hit (not a structure) gets a Hemorrhage stack, as the 150 PreLoad (dariushemo,
 -- dariushemointernal) says. The tooltip: only champions take the blade bonus. No Fury/heal of later patches.
 -- darius_q_impact_spray.troy (preloaded by the 150 script) leaves the axe once, when the blade strikes a champion (the RiotZed 4.17
--- kit's reading of 4.17 games; bone BuffBone_Cstm_Weapon_1 of the 150 skeleton).
+-- kit's reading of 4.17 games; bone BuffBone_Cstm_Weapon_1 of the 150 skeleton). DariusCleaveFx ends it with the swing.
 -- Decimate is an Instacast record (SpellData Flags bit 2): the 150 client draws no clip for such a cast, so the server plays the record's
 -- AnimationName (Spell1) in the cast frame, as Riot's 4.17 server did with this spell (RiotZed, A.castAnimation). Lock false: a locked
 -- play would keep Darius from attacking until an unlock (the Jayce trap of 0.1.17).
@@ -38,7 +38,7 @@ SelfExecuteBuildingBlocks = {
       { Function = BBSpellEffectCreate, Params = { EffectName = "darius_q_tar.troy", BindObjectVar = "Unit", TargetObjectVar = "Unit", BoneName = "chest", Flags = 0, FOWTeam = TEAM_UNKNOWN, SpecificTeamOnly = TEAM_UNKNOWN, FOWVisibilityRadius = 0, SendIfOnScreenOrDiscard = true, FollowsGroundTilt = false, FacesTarget = false, UseSpecificUnit = false, SpecificUnitOnlyVar = "Owner" } },
       { Function = BBIf, Params = { Src1Var = "Sprayed", Value2 = false, CompareOp = CO_EQUAL }, SubBlocks = {
         { Function = BBSetVarInTable, Params = { DestVar = "Sprayed", SrcValue = true } },
-        { Function = BBSpellEffectCreate, Params = { EffectName = "darius_q_impact_spray.troy", BindObjectVar = "Owner", TargetObjectVar = "Owner", BoneName = "BuffBone_Cstm_Weapon_1", Flags = 0, FOWTeam = TEAM_UNKNOWN, FOWTeamOverrideVar = "TeamID", SpecificTeamOnly = TEAM_UNKNOWN, FOWVisibilityRadius = 10, SendIfOnScreenOrDiscard = true, FollowsGroundTilt = false, FacesTarget = false, UseSpecificUnit = false, SpecificUnitOnlyVar = "Nothing" } },
+        { Function = BBSpellEffectCreate, Params = { EffectName = "darius_q_impact_spray.troy", BindObjectVar = "Owner", TargetObjectVar = "Owner", BoneName = "BuffBone_Cstm_Weapon_1", Flags = 0, FOWTeam = TEAM_UNKNOWN, FOWTeamOverrideVar = "TeamID", SpecificTeamOnly = TEAM_UNKNOWN, FOWVisibilityRadius = 10, SendIfOnScreenOrDiscard = true, FollowsGroundTilt = false, FacesTarget = false, UseSpecificUnit = false, SpecificUnitOnlyVar = "Nothing", EffectIDVar = "CleaveSpray", EffectIDVarTable = "CharVars" } },
       } },
     } },
     { Function = BBElse, Params = {}, SubBlocks = {
@@ -51,7 +51,7 @@ SelfExecuteBuildingBlocks = {
       { Function = BBMath, Params = { Src1Var = "HemoBase", Src1VarTable = "CharVars", Src1Value = 0, Src2Var = "HemoRatio", Src2Value = 0, MathOp = MO_ADD, DestVar = "HemoPerStack" } },
       { Function = BBMath, Params = { Src1Var = "HemoPerStack", Src1Value = 0, Src2Value = 0.25, MathOp = MO_MULTIPLY, DestVarTable = "NextBuffVars", DestVar = "DamageAmount" } },
       { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Owner", BuffName = "DariusHemo", BuffAddType = BUFF_STACKS_AND_RENEWS, BuffType = BUFF_Damage, Duration = 5.1, MaxStack = 5, NumberOfStacks = 1, StacksExclusive = true, CanMitigateDuration = false, BuffVarsTable = "NextBuffVars", TickRate = 0 } },
-      { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Owner", BuffName = "DariusHemoInternal", BuffAddType = BUFF_RENEW_EXISTING, BuffType = BUFF_Internal, Duration = 5.1, MaxStack = 1, NumberOfStacks = 1, StacksExclusive = true, CanMitigateDuration = false, BuffVarsTable = "NextBuffVars", TickRate = 0 } },
+      { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Owner", BuffName = "DariusHemoInternal", BuffAddType = BUFF_RENEW_EXISTING, BuffType = BUFF_Internal, Duration = 5.1, MaxStack = 1, NumberOfStacks = 1, StacksExclusive = true, CanMitigateDuration = false, BuffVarsTable = "NextBuffVars", TickRate = 0.03 } },
     } },
   } },
 }

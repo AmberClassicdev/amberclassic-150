@@ -195,8 +195,9 @@ public static class EvelynnChecks
         TestAssert.Equal(2, spells.Count, "two strikes");
         TestAssert.Near(strike, spells[0].Dealt, 0.05, "each Effect1 + Coefficient x AP (no bonus AD here)");
         TestAssert.Near(strike, spells[1].Dealt, 0.05, "the second strike deals the same");
-        // Riot's 1.0.0.151 traffic: the second 0x62 comes 0.08 to 0.26 s after the first (median 0.15).
-        TestAssert.Near(0.15, spells[1].At - spells[0].At, 0.04, $"the second strike lands 0.15 s after the first ({spells[1].At - spells[0].At})");
+        // Riot's 1.0.0.151 traffic: the second 0x62 comes 0.03 to 0.29 s after the first, on the target's next pass (every 0.267 s).
+        var gap = spells[1].At - spells[0].At;
+        TestAssert.True(gap > 0.0 && gap <= 0.27, $"the second strike lands on the target's next pass ({gap})");
         TestAssert.Equal(2, Buff(match.Hero, "EvelynnWPassive")?.Stacks ?? 0, "a champion hit by both strikes gives two Dark Frenzy stacks");
         TestAssert.Equal(2, match.Log.Effects.Count(line => line.Contains("evelynn_w_passive_0", StringComparison.OrdinalIgnoreCase)),
             $"a glow per stack, _01 and _02 ({string.Join("; ", match.Log.Effects)})");
@@ -215,7 +216,7 @@ public static class EvelynnChecks
         match.Advance(0.4);
         TestAssert.True(HitsOn(match, "Foe").Count == 1 && Buff(match.Hero, "EvelynnRShield") is null,
             "the shield waits after the hit (Riot 1.0.0.151: 0.38 to 0.62 s, mean 0.48)");
-        match.Advance(0.6);
+        match.Advance(0.65);
         TestAssert.Near(expected, HitsOn(match, "Foe").Single().Dealt, 0.05, "(Effect1 + 1% per 100 AP) of maximum health");
         TestAssert.True(Buff(match.Foe, "EvelynnRSlow") is not null, "the champion is slowed");
         TestAssert.True(Buff(match.Hero, "EvelynnRShield") is not null, "Evelynn is shielded for the champion hit");

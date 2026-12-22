@@ -146,6 +146,19 @@ public static partial class ChampionLiveRegressionChecks
         TestAssert.True(Math.Abs(speed - 75.0) < 1e-9, $"one 25 percent Slow leaves 75 of 100 speed (saw {speed:F4})");
     }
 
+    // 1.0.0.150, from Riot's replays: the additive stat is one sum with the holder's bonuses; only the multiplicative slows stack at 35 %.
+    [Check("movement.line150-slows-add-on-the-additive-stat-and-stack-at-35-percent-on-the-multiplicative")]
+    public static void SlowStagesAsRiot()
+    {
+        static double Share(double bonus, params BuffPayload[] payloads) =>
+            MovementSpeedCalculator.Calculate(300.0, 0.0, bonus, 0.0, payloads, false) / MovementSpeedCalculator.Calculate(300.0, 0.0, bonus, 0.0, [], false);
+        var exhaust = new BuffPayload { MoveSpeedMult = -0.4 };
+        TestAssert.Near(0.524, Share(0.05, new BuffPayload { MoveSpeedPercent = -0.5 }), 0.001, "rank 5 Majestic Roar on a hero with +5 %");
+        TestAssert.Near(0.42, Share(0.0, new BuffPayload { MoveSpeedPercent = -0.3 }, exhaust), 0.001, "rank 1 Majestic Roar and Exhaust");
+        TestAssert.Near(0.537, Share(0.0, new BuffPayload { MoveSpeedMult = -0.3 }, exhaust), 0.001, "a 30 % Slow and Exhaust");
+        TestAssert.Near(0.6, Share(0.1, exhaust), 1e-9, "a multiplicative slow leaves the same share whatever the bonuses");
+    }
+
     // The rules the live checks above rest on, read directly: an overlapping add carries the wire margin (Slow, the carpet bomb missile), and an
     // instant marker is one whose duration is one step at most.
     [Check("buffs.same-flush.rules-for-margins-and-instant-markers")]
@@ -357,9 +370,11 @@ public static partial class ChampionLiveRegressionChecks
 
     // Batch 389: a minion the turret kills gets its TurretDamageMarker on the lethal hit and loses it in the death cleanup of that same hit (the
     // sweep's TurretDamageMarker rows). The turret marks itself on each landed hit and the victim once the turret reads three, so the fourth
-    // hit both marks the minion and kills it.
-    [Check("buffs.same-flush.turret-kill-sends-no-marker-pair")]
-    public static void TurretKillSendsNoMarkerPair()
+    // hit both marks the minion and kills it. 1.0.0.150 (21 December 2026): an add and its remove of one flush both go out, the add first, as
+    // Riot's servers sent them (20 504 pairs under 260 names in the replays). The marker itself is a BUFF_Internal that a live match never sends;
+    // here it is queued by hand and stands for any mark a lethal hit adds.
+    [Check("buffs.same-flush.150-lethal-hit-sends-the-mark-and-its-remove")]
+    public static void LethalHitSendsTheMarkAndItsRemove()
     {
         using var match = new Match("Annie", Team.Order);
         var marker = SpellPackets.BuffNameHash("TurretDamageMarker");
@@ -381,7 +396,53 @@ public static partial class ChampionLiveRegressionChecks
         runtime.Delivery.Enqueue(SpellPackets.RemoveBuff(minion.NetId, 0, marker));
         var steps = FlushWindow(match, 0.5);
         TestAssert.False(minion.Alive, "the turret's shot kills the minion");
-        TestAssert.Equal(0, SameFlushPairs(steps, minion.NetId, marker), "the marker's add and its death cleanup never share a flush");
+        var sent = steps.Where(packet => IsAddOrRemoveOf(packet, minion.NetId, marker)).GroupBy(packet => packet.Observer).ToList();
+        TestAssert.True(sent.Count > 0, "the marker reaches the clients");
+        foreach (var observer in sent)
+            TestAssert.True(observer.Select(packet => packet.Opcode).SequenceEqual(new byte[] { SpellPackets.BuffAddOpcode, 0x80 }),
+                $"observer {observer.Key} is sent the marker's add, then its remove");
+    }
+
+    // Player report (20 December 2026): Ignite without its effect and sound when the first tick kills. The tick falls on the holder's next buff pass,
+    // so one cast in eight kills in the step of the cast itself. The SummonerDot add carries the sound (OnBuffActivate, LoL_Audio.fev) and
+    // Summoner_Cast.troy the effect: Riot sent both in the six replay casts that killed within 0.05 s.
+    [Check("buffs.same-flush.150-ignite-killing-on-its-first-tick-sends-its-buff-and-effect")]
+    public static void IgniteKillingOnItsFirstTickSendsItsBuffAndEffect()
+    {
+        var dot = SpellPackets.BuffNameHash("SummonerDot");
+        var cast = SpellPackets.BuffNameHash("Summoner_Cast");
+        var sameStep = 0;
+        for (var phase = 0; phase < 8; phase++)
+        {
+            using var match = new Match("Garen", Team.Order, enemyChampion: "Annie");
+            var garen = match.Hero(0);
+            var foe = match.Hero(1);
+            garen.SummonerSpells[0] = "SummonerDot";
+            garen.SummonerCooldowns[0] = 0;
+            foe.Position = new Position2(garen.Position.X + 300.0, garen.Position.Z);
+            FlushWindow(match, (6 + phase) / 30.0);
+            foe.Health = 5.0;
+            var request = new byte[34];
+            request[0] = 0xA3;
+            request[5] = 1;
+            BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(1), garen.NetId);
+            foreach (var offset in new[] { 6, 18 })
+            {
+                BinaryPrimitives.WriteSingleLittleEndian(request.AsSpan(offset), (float)foe.Position.X);
+                BinaryPrimitives.WriteSingleLittleEndian(request.AsSpan(offset + 8), (float)foe.Position.Z);
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(30), foe.NetId);
+            match.Clear();
+            match.Runtime.Session.Receive(1, 1, match.Runtime.Cipher.Encrypt(request), command => match.Runtime.Dependencies.Gameplay(command));
+            var first = FlushWindow(match, 1.0 / 30.0);
+            if (!foe.Alive) sameStep++;
+            TestAssert.True(BuffAddsOf(first, dot) > 0, $"phase {phase}: the SummonerDot add goes out in the step of the cast (alive: {foe.Alive})");
+            TestAssert.True(first.Any(packet => packet.Opcode == 0x8D && HashAt(packet.Packet, 6) == cast),
+                $"phase {phase}: Summoner_Cast goes out in the step of the cast");
+            FlushWindow(match, 0.4);
+            TestAssert.False(foe.Alive, $"phase {phase}: the first tick kills");
+        }
+        TestAssert.True(sameStep > 0, "one of the phases kills in the step of the cast");
     }
 
     // Batch 390 (BUF-FLUSH): Sona's Crescendo removes her Song of Discord check and re-adds it in the same tick (the sweep's Sona R row). Here the

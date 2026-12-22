@@ -149,22 +149,24 @@ public static class PolishChecks
             BinaryPrimitives.ReadUInt32LittleEndian(p.Plaintext.Span[9..]) == auraHash && p.Plaintext.Span[5] == auraSlot).ToArray();
         TestAssert.Equal(1, adds.Length, "the cloud's first pulse places the aura slow and the rest renew it in place");
         var slot = adds[0].Plaintext.Span[5];
-        var renewals = m.Captures[1].Packets.Where(p => p.Plaintext.Length >= 19 && p.Plaintext.Span[0] == 0x1F &&
+        // 1.0.0.150: Riot's servers renewed this aura with the replace packet, 1 783 times of 1 783 (150/151 replays), as every buff a script adds
+        // with BUFF_REPLACE_EXISTING (BbBuffRuntime.RenewalByCount150); the count update of batch 157 was the 132 line's own choice.
+        var renewals = m.Captures[1].Packets.Where(p => p.Plaintext.Length >= 18 && p.Plaintext.Span[0] == 0x32 &&
             BinaryPrimitives.ReadUInt32LittleEndian(p.Plaintext.Span[1..]) == enemy.NetId &&
             p.Plaintext.Span[5] == slot).ToArray();
         TestAssert.True(adds.Length + renewals.Length >= 5,
             "the cloud pulses every half second: " + (adds.Length + renewals.Length));
         TestAssert.True(renewals.All(p =>
-                Math.Abs(BinaryPrimitives.ReadSingleLittleEndian(p.Plaintext.Span[7..]) - 1.0f) < 0.05f),
+                Math.Abs(BinaryPrimitives.ReadSingleLittleEndian(p.Plaintext.Span[10..]) - 1.0f) < 0.05f),
             "every pulse carries the script's one-second duration (the HUD timer must not run out)");
         TestAssert.Equal(1, enemy.Buffs.Count(b => b.Name == "YorickDecayedAuraSlow"), "one live instance");
         TestAssert.Equal(0, m.Captures[1].Packets.Count(p => p.Plaintext.Span[0] == 0x80 &&
             BinaryPrimitives.ReadUInt32LittleEndian(p.Plaintext.Span[1..]) == enemy.NetId &&
             BinaryPrimitives.ReadUInt32LittleEndian(p.Plaintext.Span[6..]) == auraHash && p.Plaintext.Span[5] == auraSlot),
             "a replacement of a live buff withholds the removal (batch 157 part 3)");
-        TestAssert.Equal(0, m.Captures[1].Packets.Count(p => p.Plaintext.Span[0] == 0x32 &&
-            BinaryPrimitives.ReadUInt32LittleEndian(p.Plaintext.Span[1..]) == enemy.NetId),
-            "a keep-alive pulse must not re-light the client's torch (the torch restart)");
+        TestAssert.Equal(0, m.Captures[1].Packets.Count(p => p.Plaintext.Span[0] == 0x1F &&
+            BinaryPrimitives.ReadUInt32LittleEndian(p.Plaintext.Span[1..]) == enemy.NetId && p.Plaintext.Span[5] == slot),
+            "no count update for it, as on Riot's servers");
         enemy.Position = new(10000, 10000);
         for (var tick = 0; tick < 12; tick++) m.Runtime.Tick(.1);
         TestAssert.False(enemy.Buffs.Any(b => b.Name == "YorickDecayedAuraSlow"));
@@ -720,8 +722,8 @@ public static class PolishChecks
     {
         var m = new Match(); var hero = m.Hero(0);
         hero.Inventory = [new(2003, count: 9), null, null, null, null, null];
-        hero.MaxHealth = 5000; hero.Health = 500;
-        void Drink() { hero.ItemCooldowns[0] = 0; TestAssert.True(m.Cast(4, hero), "the potion is drunk"); }
+        // 1.0.0.150: the potion is regeneration, so its stat refresh puts the hero's own maximum back; each drink starts low.
+        void Drink() { hero.Health = 50; hero.ItemCooldowns[0] = 0; TestAssert.True(m.Cast(4, hero), "the potion is drunk"); }
         Drink(); m.Runtime.Tick(1.0); Drink();
         var buff = hero.Buffs.Single(b => b.Name == "RegenerationPotion");
         TestAssert.Equal(2, buff.Stacks, "second potion stacks");
@@ -759,7 +761,8 @@ public static class PolishChecks
         // so the checkpoints sit at 7.5, 22.5 and 37.5 s (the middle of each window) and the end 2 s past the third window's 45 s.
         var m = new Match(); var hero = m.Hero(0);
         hero.Inventory = [new(2003, count: 9), null, null, null, null, null];
-        hero.MaxHealth = 5000; hero.Health = 500;
+        // 1.0.0.150: the potion is regeneration, so its stat refresh puts the hero's own maximum back (no 5000 of the check's here).
+        hero.Health = 50;
         for (var i = 0; i < 3; i++) { hero.ItemCooldowns[0] = 0; TestAssert.True(m.Cast(4, hero), "the potion is drunk"); }
         int Stacks() => hero.Buffs.Where(b => b.Name == "RegenerationPotion").Sum(b => b.Stacks);
         void Run(double seconds) { for (var t = 0.0; t < seconds - 1e-9; t += 0.25) m.Runtime.Tick(0.25); }
@@ -770,12 +773,40 @@ public static class PolishChecks
         TestAssert.Equal(2, Stacks(), "second window: count - 1 stacks");
         Run(15.0);
         TestAssert.Equal(1, Stacks(), "third window");
+        hero.Health = 50;
         var before = hero.Health;
         Run(5.0);
         TestAssert.True(hero.Health - before >= 45.0, $"Potion_Internal still heals 10 a second in the third window ({hero.Health - before:0.0})");
         Run(4.5);
         TestAssert.Equal(0, Stacks(), "the third window is the last");
         TestAssert.False(hero.Buffs.Any(b => b.Name == "Potion_Internal"), "and the healing buff has left");
+    }
+
+    [Check("items.line150.potions-restore-150-health-and-100-mana-as-regeneration")]
+    public static void PotionsRestoreTheirTotalAsRegeneration()
+    {
+        // 1.0.0.150 (150/scripts/Patches/Potion_Internal.lua): +10 health or +6.667 mana regeneration a second for 15 s, as in Riot's replays.
+        foreach (var (item, perSecond, total) in new[] { (2003, 10.0, 150.0), (2004, 20.0 / 3.0, 100.0) })
+        {
+            double Restored(bool drink)
+            {
+                var m = new Match(); var hero = m.Hero(0);
+                hero.Inventory = [new(item), null, null, null, null, null];
+                m.Runtime.Tick(0.5);
+                hero.Health = 100; hero.Mana = 10;
+                double Regen() => item == 2003 ? hero.HealthRegen : hero.ManaRegen;
+                var regen = Regen();
+                if (drink) TestAssert.True(m.Cast(4, hero), $"{item} is drunk");
+                var before = item == 2003 ? hero.Health : hero.Mana;
+                m.Runtime.Tick(1.0);
+                TestAssert.Near(drink ? perSecond : 0.0, Regen() - regen, 1e-4, $"{item}: the regeneration {(drink ? "rises" : "stays")}");
+                for (var i = 0; i < 64; i++) m.Runtime.Tick(0.25);
+                TestAssert.Near(regen, Regen(), 1e-4, $"{item}: the regeneration is back after the window");
+                return (item == 2003 ? hero.Health : hero.Mana) - before;
+            }
+
+            TestAssert.Near(total, Restored(true) - Restored(false), 0.03 * total, $"{item} restores {total} over its 15 seconds");
+        }
     }
 
     [Check("items-live-potion-drunk-as-the-last-one-expires-runs-its-full-window")]
@@ -796,7 +827,7 @@ public static class PolishChecks
         {
             var m = new Match(); var hero = m.Hero(0);
             hero.Inventory = [new(item, count: 5), null, null, null, null, null];
-            hero.MaxHealth = 5000; hero.Health = 500; hero.Mana = 10;
+            hero.Health = 50; hero.Mana = 10; // the hero's own maximum: the potion's stat refresh would put it back (1.0.0.150: regeneration)
             double Restored() => item == 2003 ? hero.Health : hero.Mana;
             var label = $"{name}, {stepsLeft} steps left";
             hero.ItemCooldowns[0] = 0; TestAssert.True(m.Cast(4, hero), $"{label}: the first potion is drunk");
@@ -805,6 +836,7 @@ public static class PolishChecks
                 m.Runtime.Tick(0.25);
             TestAssert.True(stepsLeft == 0 ? Row() is null : Row() is not null, $"{label}: the first window is where it should be (row ends at {Row()?.ExpiresAt.ToString("0.000") ?? "none"}, game time {m.Runtime.Combat.CurrentTime:0.000})");
             var count = hero.Inventory[0]!.Count;
+            hero.Health = 50; hero.Mana = 10;
             hero.ItemCooldowns[0] = 0; TestAssert.True(m.Cast(4, hero), $"{label}: the second potion is drunk");
             TestAssert.Equal(count - 1, hero.Inventory[0]!.Count, $"{label}: the second potion is used up");
             var before = Restored();
@@ -857,9 +889,9 @@ public static class PolishChecks
         turret.Position = new Position2(11000, 11000); turret.Protected = false;
         turret.AcquisitionRange = 500;
         var minion = m.Runtime.Waves!.SpawnFixture(Team.Order, MinionType.Melee, 0, "C", 0, 0);
-        minion.Position = turret.Position + new Position2(600, 0);
+        minion.Position = turret.Position + new Position2(700, 0);
         TestAssert.True(m.Runtime.Combat.AcquireTurretTarget(turret) is null,
-            "a minion 600 units away is outside the turret's 500-unit acquisition range (its attack reach is 750)");
+            "a minion 700 units away is outside the turret's 500-unit acquisition range edge to edge (636), inside its attack reach (886)");
         minion.Position = turret.Position + new Position2(400, 0);
         TestAssert.Equal(minion, m.Runtime.Combat.AcquireTurretTarget(turret),
             "inside the acquisition range the minion is acquired");

@@ -91,17 +91,22 @@ public sealed partial class SpellSystem
     private readonly HeroStatsService? _heroStats;
     private HeroAttackOrderSystem? _heroOrders;
     private double _time;
+    // 1.0.0.150: whether the clock already stands at the step whose packets leave next (from this step's Tick to EndStep).
+    private bool _stepOpen;
     // Batch 404: actions due at a later match time (RunAt), run in the order they were queued once the step's clock reaches them.
     private readonly List<(double At, Action Run)> _timedActions = new();
     // Batch 246: each holder's self-buff poll line (Bb.BbSelfUpdate) and whether this step is on it. Batch 720: every unit keeps one, the
     // pass its buffs' bare BuffOnUpdateActions run on (BbBuffRuntime.OnTick); held weakly, so a unit the world removed takes its line along.
     private sealed class UpdateLine
     {
-        public double NextAt;
         public double SteppedAt = double.NaN;
         public bool Due;
     }
     private readonly ConditionalWeakTable<Entity, UpdateLine> _updateLines = new();
+    // The match's pass (StepSelfUpdate): when it is due next, the step it was last read on and whether that step is one.
+    private double _passNextAt = double.NegativeInfinity;
+    private double _passStep = double.NaN;
+    private bool _passDue;
 
     public SpellSystem(
         WorldState world,
@@ -158,6 +163,35 @@ public sealed partial class SpellSystem
     public void RunAt(double at, Action action) => _timedActions.Add((at, action));
 
     /// <summary>
+    /// 1.0.0.150: the step is over, its deferred orders included, and its packets leave now. A cast made in it started its client's window with
+    /// it (<see cref="SpellWindup.StepSent"/>).
+    /// </summary>
+    internal void EndStep()
+    {
+        _stepOpen = false;
+        foreach (var hero in _world.Entities.Values)
+            if (hero.UnitType == UnitType.Hero) SpellWindup.StepSent(hero);
+    }
+
+    /// <summary>
+    /// 1.0.0.150: how much later than this clock the packets queued now leave: a cast made between two steps (a press the network pump read, a
+    /// robot's order) leaves at the end of the next one, so its cast frame on the client comes a step later than this clock counts.
+    /// </summary>
+    private double SendLead => _stepOpen ? 0.0 : 1.0 / 30.0;
+
+    /// <summary>
+    /// 1.0.0.150: what a cast's windup counts on top of its cast time, so its cast frame comes a cast time after the packet that announces it: the
+    /// step the packet waits for (<see cref="SendLead"/>), 0 for a cast with no windup. Riot's 1.0.0.150 and 151 replays, from the cast answer
+    /// to the end of the channel: Recall's cast frame 0.48 to 0.54 s (2 603, cast time 0.5; 0.47 here before), Gragas's W 1.41 to 1.47 (122,
+    /// 1.44; 1.40), Galio's R 2.24 to 2.29 (14 of 15, 2.25; 2.20). Heroes only: the replays above measure theirs, and a Dominion guardian that
+    /// waits for its cast frame before its next shot would fire every 1.533 s instead of 1.5. AMBERLINE_CAST_LEAD=0 in the server's environment counts from the press again.
+    /// </summary>
+    internal double WindupLead(Entity caster, double windup) =>
+        windup > 1e-9 && caster.UnitType == UnitType.Hero && CountsWindupFromPacket ? SendLead : 0.0;
+
+    private static bool CountsWindupFromPacket { get; } = Environment.GetEnvironmentVariable("AMBERLINE_CAST_LEAD") != "0";
+
+    /// <summary>
     /// Reconstruction (batch 419, batch 418 evidence): an effect the wire sent unbound because its unit was dead (ReplicationDelivery.OnWire) is killed
     /// at that unit's corpse end, CombatService.CorpseReapSeconds after the death, as a placemarker's effect is (BbBuffRuntime.OnUnitDeath).
     /// </summary>
@@ -174,7 +208,7 @@ public sealed partial class SpellSystem
     /// <summary>
     /// Batch 720: the instant the unit's line is due next (its next pass after this step's), or +infinity for a unit no step has met yet.
     /// </summary>
-    internal double SelfUpdateNextAt(Entity unit) => _updateLines.TryGetValue(unit, out var line) ? line.NextAt : double.PositiveInfinity;
+    internal double SelfUpdateNextAt(Entity unit) => _updateLines.TryGetValue(unit, out _) ? _passNextAt : double.PositiveInfinity;
 
     // Riot 150 replays (spectator 150/151 wire, 20 December 2026): the pass restarts from the instant it ran, not from its theoretical line.
     // Between two runs of the same buff's update hook (Sona's 0.25 s auras re-added on every pass of their holder, ~16 000 intervals) Riot
@@ -184,19 +218,28 @@ public sealed partial class SpellSystem
     // BuildingBlocksBase.luaobj of 1.0.0.150, function 92: track = track + period, one run per call) has no drift of its own: the
     // drift of the periodics is the pass's. The old line advanced by whole intervals from the last one and alternated 7 and 8 steps
     // (0.233/0.267 s): a 0.25 s buff re-added on it was still alive one time in two.
-    // Riot also gives a unit made during the game its first pass one interval after its creation (~0.26 s), not at once.
-    // Batch 256: a bound non-champion unit (Bb.BbUnitCharacterModule) steps its own line here too, and forgets it when unbound.
+    // The pass is one for the whole match: every unit takes it in the same frame, whatever its creation. Timed buffs that ran out, by the
+    // frame their remove (0x79) came in (73 spectator replays of 1.0.0.151): hero and hero 64 776 in the same frame against about 40 in
+    // each other frame of the pass, minion or pet and hero 14 460 against about 50, two minions or pets 85 682 against about 90. A line of
+    // its own from each unit's creation (before 22 December 2026) put a minion wave's pass up to 7 frames from the heroes'; a wave one frame
+    // before Hecarim lost and got his Spirit of Dread mark on each of its pulses.
+    // Batch 256: a bound non-champion unit (Bb.BbUnitCharacterModule) steps its line here too, and forgets it when unbound.
     internal bool StepSelfUpdate(Entity unit)
     {
-        // A hero is there from the game's start and takes its first pass at once; a unit made during the game (a minion, a ward, a
-        // placemarker cube, a pet) one interval after its first step (Cassiopeia's Noxious Blast and Miasma poisons from their cubes come
-        // 0.12 to 0.16 s later at Riot than at its 0.5/0.43 s delay).
-        if (!_updateLines.TryGetValue(unit, out var line))
-            _updateLines.Add(unit, line = new UpdateLine
-                { NextAt = unit.UnitType == UnitType.Hero ? _time : _time + Bb.BbSelfUpdate.Interval });
-        line.SteppedAt = _time;
-        line.Due = _time + 1e-9 >= line.NextAt;
-        if (line.Due) line.NextAt = _time + Bb.BbSelfUpdate.Interval;
+        if (_passStep != _time)
+        {
+            _passStep = _time;
+            _passDue = _time + 1e-9 >= _passNextAt;
+            if (_passDue) _passNextAt = _time + Bb.BbSelfUpdate.Interval;
+        }
+        // A hero is there from the game's start and takes a pass on its first step, then the match's; a unit made during the game (a minion, a
+        // ward, a placemarker cube, a pet) takes the next one after the step it came in, anywhere inside one interval of its creation as at
+        // Riot: Cannon Barrage's cube slows for the first time 0.01 to 0.25 s after it appears (29 casts), Leona's Solar Flare, a 0.5 s buff on
+        // a cube, falls 0.48 to 0.77 s after the cast frame (55 casts).
+        var known = _updateLines.TryGetValue(unit, out var line);
+        if (!known) _updateLines.Add(unit, line = new UpdateLine());
+        line!.SteppedAt = _time;
+        line.Due = known ? _passDue : unit.UnitType == UnitType.Hero;
         // 1.0.0.150: the stack count drops held for this holder's pass go out on it (ProtocolSpellEffectSink.BeginStackDrop).
         if (line.Due) _effects.OnHolderPass(unit);
         return line.Due;
@@ -595,22 +638,18 @@ public sealed partial class SpellSystem
         hero.AutoAttackResumeAt = 0.0;
         hero.CastPostponedOrder = null;
         _scriptAttackOrders.Remove(hero.NetId);
-        StopCastGesture(hero);   // also sends a held unlock (batch 912)
+        StopCastGesture(hero);
         if (hero.PendingCast is not null) hero.PendingCast = null;
         // Every fresh order is the stop source Move/Attack of a running script channel (Janna's Monsoon).
         _championHooks.CancelChannel(hero, "order");
     }
 
-    // The cast clip of a windup child cast (Ezreal Q/W, Sivir Q, Blitzcrank Q) outlasts its 0.25 s
-    // uncancellable windup. The stock client refuses Stop during that windup
-    // (the cancel-blocked check), so only a later order cuts the clip;
-    // that keeps the hero from sliding in it (playtest #7/#22).
+    // 1.0.0.150: a cast's clip is the client's to end. The 132 server cut it with a stop (0x2B) at the first order after the windup (playtest
+    // #7/#22: Ezreal Q/W, Sivir Q, Blitzcrank Q); Riot's 150/151 servers never do: no 0x28 after 2362 Mystic Shot, 356 Rocket Grab, 252 Spiral
+    // Blade, 260 Barrel Roll, 189 Smoke Screen, 105 Final Spark and 49 Void Ooze missiles.
     internal void StopCastGesture(Entity hero)
     {
-        ReleaseHeldUnlock(hero);
-        if (!hero.CastClipActive || SpellWindup.IsWindingUp(hero)) return;
-        hero.CastClipActive = false;
-        if (_effects.IsReferenceReady(hero)) _effects.StopAnimation(hero);
+        if (!SpellWindup.IsWindingUp(hero)) hero.CastClipActive = false;
     }
 
     /// <summary>
@@ -625,33 +664,13 @@ public sealed partial class SpellSystem
         if (!hero.AnimationLocked || hero.ForcedMove is not null) return;
         foreach (var buff in hero.Buffs.Where(buff => string.Equals(buff.Name, "UnlockAnimation", StringComparison.Ordinal)).ToArray())
             if (buff.Slot >= 0) _buffs.Remove(hero, buff.Slot);
-        // The unlock that buff ran may have been held (batch 912): the cast's gesture still needs the client's lock gone first.
-        ReleaseHeldUnlock(hero);
-    }
-
-    /// <summary>
-    /// Batch 912 (owner, 19 November 2026: "After using Ahri W it cancels the animation after ~0.5s"): units whose timed unlock
-    /// (the <c>UnlockAnimation</c> buff's <c>BBUnlockAnimation</c>) was held while their scripted clip still plays, with the clip's end
-    /// (<see cref="Bb.BbNativeHandlers"/>). The 132 client has no 0x2B that releases a lock and keeps the clip (every flag combination stops it,
-    /// client runs of batch 912), so the stop goes out with the first thing that needs the lock gone: an order, a cast or a scripted play. A
-    /// unit nothing interrupts plays the clip to its end, when the client's lock goes with it. Reconstruction: the 2011 Ahri spotlight shows
-    /// Fox-Fire's whole spin while she stands; the retail server's unlock is server code.
-    /// </summary>
-    private readonly Dictionary<uint, double> _heldUnlocks = new();
-
-    internal void HoldUnlock(Entity unit, double clipEnd) => _heldUnlocks[unit.NetId] = clipEnd;
-
-    /// <summary>Sends a held unlock's stop (0x2B) before whatever needs the client's lock gone; nothing once the clip has ended.</summary>
-    internal void ReleaseHeldUnlock(Entity unit)
-    {
-        if (!_heldUnlocks.Remove(unit.NetId, out var clipEnd) || _time >= clipEnd) return;
-        if (_effects.IsReferenceReady(unit)) _effects.StopAnimation(unit);
     }
 
     public void Tick(double dt)
     {
         if (!double.IsFinite(dt) || dt < 0.0) throw new ArgumentOutOfRangeException(nameof(dt));
         _time += dt;
+        _stepOpen = true;
         // The projectile phase's own queued lines (a windup's cast frame runs SelfExecute there) wait for the next phase too.
         LineLaunchWindowOpen = true;
         // Missiles and delayed impacts share one insertion-ordered phase. This
@@ -945,7 +964,7 @@ public sealed partial class SpellSystem
     /// (the 2D distance test). <paramref name="range"/> already holds the FlatCastRangeMod.
     /// </summary>
     internal static double UnitCastReach(SpellData spell, double range, Entity caster, Entity target) =>
-        spell.CastRangeUseBoundingBoxes ? range + caster.CombatRadius + target.CombatRadius : range;
+        spell.CastRangeUseBoundingBoxes ? range + HitRadius.Of(caster) + HitRadius.Of(target) : range;
 
     /// <summary>
     /// The point the approach walks to for a point cast: <paramref name="point"/> itself when <paramref name="from"/> is in range of it, else the
@@ -1083,7 +1102,7 @@ public sealed partial class SpellSystem
         {
             // Batch 807: an attack order is postponed for a windup spell and handed back after its cast frame (batch 929: a walk too).
             if (!droppedScriptOrder)
-                PostponedHeroOrders.PostponeForCast(this, hero, OrderHandBackDelay(hero, slot, data), _time, keepWalk: !_castEndsApproach);
+                PostponedHeroOrders.PostponeForCast(this, hero, OrderHandBackDelay(hero, slot, data), _time + SendLead, keepWalk: !_castEndsApproach);
             _combat.InterruptBasicAttack(hero);
             hero.Waypoints.Clear();
             hero.Target = null;
@@ -1183,7 +1202,7 @@ public sealed partial class SpellSystem
     /// </summary>
     internal void InterruptOrderForChildWindup(Entity hero, SpellData data)
     {
-        PostponedHeroOrders.PostponeForCast(this, hero, data.CastDelay, _time);
+        PostponedHeroOrders.PostponeForCast(this, hero, data.CastDelay, _time + SendLead);
         _combat.InterruptBasicAttack(hero);
         hero.Waypoints.Clear();
         hero.Target = null;

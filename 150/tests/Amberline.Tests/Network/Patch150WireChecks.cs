@@ -480,7 +480,7 @@ public static class Patch150WireChecks
     {
         // 150 has 0x41-0x43 ExtraAttack1-3, 0x44 CritAttack, 0x45-0x47 ExtraCritAttack1-3, and no miss or dodge slot.
         var units = new Patch150Units();
-        foreach (var (from, to) in new (byte, byte)[] { (0, 0), (0x42, 0x42), (0x44, 0x44), (0x45, 0), (0x46, 0), (0x47, 0x45), (0x49, 0x47) })
+        foreach (var (from, to) in new (byte, byte)[] { (0, 0x40), (0x42, 0x42), (0x44, 0x44), (0x45, 0x40), (0x46, 0x40), (0x47, 0x45), (0x49, 0x47) })
         {
             var attack = WithNetId(0x0D, Hero, 15);
             attack[14] = from;
@@ -754,12 +754,42 @@ public static class Patch150WireChecks
         TestAssert.Equal((byte)1, push[9], "use spells");
         TestAssert.Equal("EliseSpider", System.Text.Encoding.ASCII.GetString(push, 10, 11));
         TestAssert.Equal((byte)0, push[21]);
+        // Riot's flags at 9: 2 for Lulu's Whimsy and Pulsefire Ezreal's upgrades, 0 for the other models without spells (1.0.0.150 to 154 replays).
+        foreach (var (model, flags) in new[] { ("LuluSquill", 2), ("LuluKitty", 2), ("Ezreal_cyber_1", 2), ("Ezreal_cyber_3", 2), ("OriannaNoBall", 0), ("UdyrPhoenix", 0) })
+            TestAssert.Equal((byte)flags, Wire(SpellPackets.PushCharacterData(elise, 2, model), new Patch150Units())[9], $"flags of {model}");
         var pushed = Wire(FxPackets.CreateGroup(spider, 0x40000901, new(100, 200), new NavigationBounds(0, 14000, 0, 14000), (_, _) => 0f), other);
         TestAssert.Equal(Patch150Wire.CharacterPackageHash("EliseSpider", 1), BinaryPrimitives.ReadUInt32LittleEndian(pushed.AsSpan(6)));
         Wire(SpellPackets.PushCharacterData(nidalee, 1, "Nidalee_Cougar", useSpells: true), units);
         TestAssert.Equal(Patch150Wire.CharacterPackageHash("Nidalee_Cougar", 0), Package(cougar));
     }
 
+
+    [Check("protocol.150-same-champion-in-two-skins-keeps-each-package")]
+    public static void SameChampionInTwoSkinsKeepsEachPackage()
+    {
+        // Riot's 1.0.0.150/151 server keyed every effect of a skin 1 Kha'Zix under Khazix01 (4 609 effects in 6 replays): the caster's skin decides.
+        const uint first = 0x40000021, second = 0x40000022, leap = 0x2222, firstLeap = 0x40000900, secondLeap = 0x40000901, foreign = 0x40000902;
+        var buff = SpellPackets.BuffNameHash("KhazixPDamage");
+        uint Key(string character, int skin) => Patch150Wire.CharacterPackageHash(character, skin);
+        var units = new Patch150Units
+        {
+            FxOwners = hash => hash == leap ? [("Khazix", -1)] : null,
+            BuffOwners = hash => hash == buff ? ["Khazix"] : null,
+            FxPackageOfEffect = id => id switch { firstLeap => Key("Khazix", 0), secondLeap => Key("Khazix", 1), foreign => Key("Ahri", 3), _ => 0 },
+            BuffPackageOfAdd = (holder, _) => holder == second ? Key("Khazix", 1) : Key("Khazix", 0),
+        };
+        Wire(SpawnPackets.CreateHero(first, 1, "Player", "Khazix", teamIsOrder: true, skinId: 0), units);
+        Wire(SpawnPackets.CreateHero(second, 2, "Other", "Khazix", teamIsOrder: false, skinId: 1), units);
+        uint Effect(uint id) => BinaryPrimitives.ReadUInt32LittleEndian(Wire(FxPackets.CreateGroup(leap, id, new(100, 200),
+            new NavigationBounds(0, 14000, 0, 14000), (_, _) => 0f), units).AsSpan(6));
+        uint Added(uint holder) => BinaryPrimitives.ReadUInt32LittleEndian(
+            Wire(SpellPackets.AddBuff(new BuffAdd(holder, 3, 5, buff, 0f, holder, 1, 0, 2f)), units).AsSpan(13));
+        TestAssert.Equal(Key("Khazix", 0), Effect(firstLeap), "the base Kha'Zix's leap");
+        TestAssert.Equal(Key("Khazix", 1), Effect(secondLeap), "the Mecha Kha'Zix's leap");
+        TestAssert.Equal(Key("Khazix", 0), Effect(foreign), "another character's key: the folder's package, in the first skin given");
+        TestAssert.Equal(Key("Khazix", 0), Added(first), "the base Kha'Zix's buff");
+        TestAssert.Equal(Key("Khazix", 1), Added(second), "the Mecha Kha'Zix's buff");
+    }
 
     [Check("protocol.150-fx-script-origin-package")]
     public static void FxCreateGroupNamesTheScriptOriginPackage()
@@ -886,6 +916,9 @@ public static class Patch150WireChecks
         var missFortune = Patch150Wire.CharacterPackageHash("MissFortune", 0);
         units.BuffPackageOfAdd = (holder, slot) => holder == 0x40000002 && slot == 3 ? missFortune : 0;
         TestAssert.Equal(missFortune, BinaryPrimitives.ReadUInt32LittleEndian(Sent(stack).AsSpan(13)), "the adding script's package");
+        units.BuffPackageOfAdd = (_, _) => missFortune;
+        TestAssert.Equal(0xd553ffbdu, BinaryPrimitives.ReadUInt32LittleEndian(Sent(SpellPackets.BuffNameHash("Stun")).AsSpan(13)),
+            "a common control stays under [Shared] whoever adds it");
         TestAssert.Equal(Patch150Wire.CharacterPackageHash("Elise", 0), BinaryPrimitives.ReadUInt32LittleEndian(Sent(cocoon).AsSpan(13)),
             "a folder buff keeps its folder's package");
         units.BuffPackageOfAdd = null;

@@ -484,6 +484,11 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
         if (!ChampionSpellSupport.CanAddControl(attacker, target, "Taunt")) return;
         // Added without ChampionSpellSupport.AddBuff: that helper records the assist marker for every "Taunt" add and credits a pet's owner,
         // while Taunt.luaobj applies it only when the attacker itself is a champion (CO_IS_TYPE_HERO).
+        // 1.0.0.150: a taunt over the same taunter's live one ends it and adds a new one (Riot's 1.0.0.150/151 replays: 5 081 pairs of 0x79 and
+        // 0xB4 in one frame, no 0x1C nor 0x2F).
+        if (target.Buffs.FirstOrDefault(item => item.Type == BuffType.Taunt && item.CasterNetId == attacker.NetId &&
+                                                string.Equals(item.Name, "Taunt", StringComparison.Ordinal)) is { } running)
+            Spells.Buffs.Remove(target, running.Slot);
         var buff = Spells.Buffs.Add(target, "Taunt", BuffType.Taunt, duration, attacker.NetId, null, canMitigateDuration: true);
         if (buff is not null && attacker.UnitType == UnitType.Hero) Spells.Combat.RecordSupportAssist(attacker, target, 10.0);
         // Batch 945: and Taunt.luaobj's OnBuffActivate particles, by the taunter's mark (DrawTauntEffects).
@@ -523,7 +528,8 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
         {
             var surprise = attacker?.SkinId == 6;
             fear.Payload.FxNetId = Spells.Effects.CreateEffect(surprise ? "GlobalFear_Surprise.troy" : "Global_Fear.troy", target.Position,
-                target.Position, targetNetId: target.NetId, bindNetId: target.NetId, persistent: true);
+                target.Position, targetNetId: target.NetId, bindNetId: target.NetId, persistent: true,
+                flags: 0x0020); // the script-made form (SpellEffectCreate below): 1242 of 1242 Global_Fear in Riot's 1.0.0.150/151 replays
             if (surprise && Spells.Effects.IsReferenceReady(attacker!))
                 fear.Payload.ExtraFxNetId = Spells.Effects.CreateEffect("Party_HornConfetti_Instant.troy", attacker!.Position, attacker.Position,
                     targetNetId: attacker.NetId, bindNetId: attacker.NetId, boneName: "BUFFBONE_CSTM_HORN", flags: 0x0080);
@@ -565,7 +571,11 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
         // and the enemy attack reveals (VisibilityRules.BuildObserverProviders, batch 438); its radius is Paranoia's shipped -300.
         // Not recovered: the pointer target of the setter and the fog code that reads the status bit (bit 9).
         // Reconstruction: BUFF_NearSight is the buff type of the name, and the script's PersistsThroughDeath is not modelled.
-        ChampionSpellSupport.AddBuff(Spells, target, "NearSight", BuffType.NearSight, duration, caster.NetId, null, mitigate: false);
+        // 1.0.0.150: the native renews the buff its caster already has on the unit. Riot's 1.0.0.150/151 replays: 880 renewals (0x1C), no
+        // remove-and-add pair, in Graves's smoke, whose BuffOnUpdateStats asks for 0.25 s on each of the unit's passes. Ours ended the lapsed
+        // buff and added it again on every pass, so the darkness blinked.
+        _host.Buffs.Add(new BbBuffRequest(target, caster, "NearSight", (int)BbBuffAddType.BUFF_RENEW_EXISTING, (int)BbBuffType.BUFF_NearSight, 1,
+            duration, 0.0, false, new BbTable()));
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -599,12 +609,13 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
             ? target.Buffs.FirstOrDefault(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase)) : null;
         // During a buff's deactivation the answer is the time it had left: YorickRARemovePet asks that to tell its removal from its expiry,
         // and kills the revenant only for the removal. Here the lifecycle has taken the buff off the unit already, so the buff whose
-        // deactivation is running answers with the time it had left.
+        // deactivation is running answers with the time it had left. That is below 0 for a buff that ran out: it goes on its holder's pass, up to
+        // 0.27 s after its end. AhriFoxFire asks for less than -0.001 before it plays Ahri_foxfire_obd-sound.troy, and Riot's server played it.
         if (buff is null && _host.HasFrame && _host.Frame.Buff is { } leaving && Unit(call, "TargetVar") is { } holder &&
             ReferenceEquals(holder, leaving.Owner) && call.Value("BuffName") is string leavingName &&
             string.Equals(leaving.Name, leavingName, StringComparison.OrdinalIgnoreCase) && _host.Frame.Hook == "OnBuffDeactivate")
         {
-            StoreOut(call, "Dest", Math.Max(0.0, leaving.State.ExpiresAt));
+            StoreOut(call, "Dest", leaving.State.ExpiresAt);
             return;
         }
         StoreOut(call, "Dest", buff is null ? 0.0 : Math.Max(0.0, buff.ExpiresAt));
@@ -911,13 +922,10 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
         if (stacks < 1) return;
         // The add native reads BuffVarsTable with the default "NextBuffVars"; the buff gets a copy of that table.
         var vars = new BbTable();
-        // Reconstruction (batch 430): a spell's own self buff, added by its SelfExecute, also starts from the cast's InstanceVars (NextBuffVars
-        // wins on a shared key). CarpetBomb's SelfExecute sets TickDuration = Duration / TickAmount into InstanceVars, and its self buff's
-        // BuffOnUpdateActions reads it back as the BBExecutePeriodically period. Handed over only NextBuffVars, the period was 0 and the trail dropped
-        // a zone every server step (26 zones at the max range, where TickAmount 15 is the script's count). Retail's hand-off is not in the shipped
-        // files; the shipped script's own clock is the evidence.
-        if (_host.Frame is { Hook: "SelfExecute" } && name == _host.Frame.ScriptName && call.Scope.InstanceVars is { } cast)
-            foreach (var entry in cast.Entries) vars[entry.Key] = entry.Value;
+        // 1.0.0.150: only that table. The 132 line also handed a spell's own self buff the cast's InstanceVars (batch 430), for CarpetBomb, whose
+        // SelfExecute writes TickDuration there and whose buff names it as its BBExecutePeriodically period. Riot's server did not: with no
+        // period the first pass runs twice (at once, then as due) and each later pass once, and in the 77 Valkyries of the 1.0.0.151 replays
+        // that show it, the first pass always left two zones on one spot, the later ones one. Gate copies its InstanceVars into NextBuffVars itself.
         var varsName = call.Value("BuffVarsTable") ?? "NextBuffVars";
         foreach (var entry in BbBaseLibrary.GetTable(call.Scope, varsName, create: false).Entries) vars[entry.Key] = entry.Value;
         // MaxStack is read with the integer getter (the same in 126): the variable MaxStackVar names in MaxStackVarTable when
@@ -999,10 +1007,19 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<BbBuffInstance, System.Runtime.CompilerServices.StrongBox<uint>> BuffPackages150 = new();
 
+    /// <summary>The package key of a buff that <paramref name="frame"/> adds: the adding script's, but Orianna's buffs go under their own script's.</summary>
+    internal static uint BuffPackage150(string buffName, BbHookFrame frame, WorldState world, Amberline.Data.GameDataPaths paths)
+    {
+        var caster = frame.Caster ?? frame.Owner;
+        if (caster is { OwnerNetId: not 0 } && world.Get(caster.OwnerNetId) is { UnitType: UnitType.Hero } owner) caster = owner;
+        var orianna = caster is null ? 0 : ScriptPackages150.OriannaPackageOf(buffName, caster);
+        return orianna != 0 ? orianna : EffectPackage150(frame, world, paths);
+    }
+
     /// <summary>Notes the 150 package key of the script run that added <paramref name="buff"/> (BbBuffRuntime, at the buff's first add).</summary>
     internal static void NoteBuffPackage150(BbBuffInstance buff, BbHookFrame frame, WorldState world, Amberline.Data.GameDataPaths paths)
     {
-        var package = EffectPackage150(frame, world, paths);
+        var package = BuffPackage150(buff.Name, frame, world, paths);
         if (package != 0) BuffPackages150.AddOrUpdate(buff, new System.Runtime.CompilerServices.StrongBox<uint>(package));
     }
 
@@ -1086,7 +1103,7 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
             return;
         }
         var bound = Unit(call, "BindObjectVar");
-        var targetObject = Unit(call, "TargetObjectVar");
+        var targetObject = Fx150TargetPoint.HasNoTarget(effect) ? null : Unit(call, "TargetObjectVar");
         // PosVar and TargetPosVar name a point or a unit, read as the client's shared position getter reads them (BbSpellHost.Ground) and as
         // SpawnPosition reads a spawn's PosVar. A unit names its own position: Gragas's barrel boom names the barrel (PosVar 'Attacker') and Vladimir's nova
         // the victim (PosVar 'Target'). Without PosVar the source falls back to the bind object, then the target object, then the owner; without TargetPosVar
@@ -1099,10 +1116,15 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
         // OrientTowardsVar names the point or unit the create turns to: Cassiopeia's CassDeathDust, Galio's wind tunnel rune and Nocturne's frost path name
         // a point, Oriana's ghosts and Riven's trails name the owner. The 0x8C direction is the flat unit vector from the effect to it. Batch 582 decoded
         // the client's use: a non-zero direction becomes the emitter's frame (local z = the
-        // direction, y = up) and a zero one leaves the emitter unturned; flag 0x40 (FollowsGroundTilt; not sent: Galio's create sets it false) would first project it on
+        // direction, y = up) and a zero one leaves the emitter unturned; flag 0x40 (FollowsGroundTilt; Galio's create sets it false) would first project it on
         // the ground's normal. Galio's wind tunnel leaves (galio_windTunnel_rune: e-local-orient, p-vel (0, 0, 700)) blow along that
         // local z, so the zero direction sent before batch 364 laid the tunnel along the world axis (owner finding 18, game of 26 October).
         var direction = FlatDirection(position, PositionOf(PositionOperand(call, "OrientTowardsVar")));
+        // Riot's 1.0.0.150/151 server left OrientTowardsVar at the world origin when the script names none, and sent the direction to that point
+        // for every effect that is not bound to a unit or whose script names PosVar (51 000 creates of the replays; Lux, Corki, Gragas, Vayne's
+        // Tumble ...). An effect that only follows its unit has no direction (367 000 creates).
+        var towardsOrigin = call.Value("OrientTowardsVar") is null && (sourceOperand is not null || bound is null || IsPlacemarkerCube(bound));
+        if (towardsOrigin && !Fx150TargetPoint.HasNoDirection(effect)) direction = FlatDirection(position, default(Position2));
         // 1.0.0.150 (20 December 2026): a name the client has no particle file for is sent all the same, as Riot's 150 server sent it (the
         // client logs it and draws nothing). 150/151 replays: volibear_r_lasthit_sound 283, dariusexecutecastsound 123 (every Noxian
         // Guillotine), taric_hammerinternal 102, vlad_bloodking_blood_skin 88, fiora_parry_block_sound with every parry. Owner rule (20 December):
@@ -1152,10 +1174,10 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
         // FacesTarget: wire flag 0x0080, the emitter's per-frame target-facing branch, recorded in docs/maintenance/2026-09-24-orianna-native-retest.md; the
         // effect keeps following its source and target, so a replay for a late observer reads their positions at delivery.
         var faces = Flag(call, "FacesTarget", false) && targetObject is not null;
-        // Riot's 150 server also set 0x0080 on a create with FacesTarget, no target object and a direction (OrientTowardsVar): Battlecast
+        // Riot's 150 server also set 0x0080 on a create with FacesTarget, no target object and a direction (named, or to the origin: evelyn_invis_exit_cas, 183 of 183): Battlecast
         // Cho'Gath's Chogath_Mecha_Scream_cas.troy goes out bound to nothing, target 0, flags 0xA0, with the cast's direction (18 of 18 in
         // the 1.0.0.151 replays with the skin), and Riven's exile_Q_01/02_detonate creates of the shipped RivenTriCleaveDamage go out the same way. Only the wire flag: the live source and target positions below still need a target object.
-        var facesOrientation = Flag(call, "FacesTarget", false) && targetObject is null && call.Value("OrientTowardsVar") is not null;
+        var facesOrientation = Flag(call, "FacesTarget", false) && targetObject is null && direction != default;
         // Batch 479b (proven in the client: the flags word's 0x100 binds a PARFlexValue to the effect):
         // BindFlexToOwnerPAR (Odin_Prism_Red/Green, the centre crystals' shards) sets it on the wire. The shipped scripts that set it bind the
         // flex to their owner's PAR, which the wire carries for the unit (ProductionMatchComposition.ReplicatesPar).
@@ -1204,8 +1226,9 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
                 : null;
             Spells.Effects.EffectPackage = package150;
             // The fourth net id Riot's 150 server gave these names (Fx150FourthNetId): the script's caster, else its owner.
-            Spells.Effects.EffectFourthNetId = _host.HasFrame && Fx150FourthNetId.Names.Contains(effect)
-                ? (_host.Frame.Caster ?? _host.Frame.Owner)?.NetId ?? 0 : 0;
+            // A script run by a placemarker names the hero behind it (Gragas's barrel, 327 of 327; Gangplank's cannonballs, 346 of 346).
+            var author = _host.HasFrame && Fx150FourthNetId.Names.Contains(effect) ? _host.Frame.Caster ?? _host.Frame.Owner ?? bound : null;
+            Spells.Effects.EffectFourthNetId = author is null ? 0 : author.OwnerNetId != 0 && IsPlacemarkerCube(author) ? author.OwnerNetId : author.NetId;
             // An unbound effect stands at its point's height, as the stock create reads the script's 3D point: a missile's end (MissileEndPosition)
             // is its flight height above the ground, a placemarker spawned there keeps it. Riot's 1.0.0.151 spectator replays (Summoner's
             // Rift, ground from the map's navigation grid): ZiggsW_mis_ground, ZiggsWRing and ZiggsW_tar 100 above the ground (55 of 59),
@@ -1216,6 +1239,8 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
             // sent with y 0 (and a marker spawned at it) reads as below the ground, where Riot's effects at a cast point stood on it.
             Spells.Effects.EffectHeightAboveGround = Math.Max(0.0, placemarker is not null ? placemarker.Height
                 : bound is null && sourceOperand is BbTable ? _host.HeightAbove(sourceOperand) : 0.0);
+            Spells.Effects.EffectTargetAtOrigin = postTarget is null && (placemarker is null ? targetObject is null : beam is null) &&
+                Fx150TargetPoint.IsOrigin(effect);
             var id = sent ? Spells.Effects.CreateEffect(effect, placemarker?.Position ?? position, target: beam is not null || postTarget is not null ? targetPoint : placemarker?.Position ?? targetPoint,
                 targetNetId: placemarker is null ? (targetObject?.NetId ?? 0) : (beam?.NetId ?? 0), bindNetId: placemarker is null ? (bound?.NetId ?? 0) : 0, direction: direction,
                 ownerPosition: placemarker is null ? targetObject?.Position : (beam ?? postTarget)?.Position,
@@ -1226,12 +1251,16 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
                 // 0x20 (EFFCREATE_SIMULATE_WHILE_OFF_SCREEN; 150 exe 0x9a03fc sets the emitter's render bit 2): Riot's 150 server set it on the
                 // script-made effects (LoLReplay replays of October 2012: 0x20 or 0xA0 with FacesTarget on 97% of them; 0 mostly on the engine's
                 // own hit effects). The 132 scripts pass no Flags of their own (0 in every SpellEffectCreate of release 0.0.0.68).
-                flags: (ushort)(0x0020 | (faces || facesOrientation ? 0x0080 : 0) | (barePar ? 0x0100 : 0)), targetBoneName: call.Value("TargetBoneName") as string, unbound: fallback,
+                // 0x40 (FollowsGroundTilt): the two 132 scripts that set it, Kog'Maw's Void Ooze and Nocturne's Duskbringer, went out with 0x60 on every
+                // create (162 and 898 in Riot's 1.0.0.150/151 replays), as did Jayce's landing (63).
+                flags: (ushort)(0x0020 | (Flag(call, "FollowsGroundTilt", false) ? 0x0040 : 0) | (faces || facesOrientation ? 0x0080 : 0) |
+                    (barePar ? 0x0100 : 0)), targetBoneName: call.Value("TargetBoneName") as string, unbound: fallback,
                 fowTeam: EffectTeam(call, "FOWTeam", "FOWTeamOverrideVar") ?? placemarker?.Team,
                 fowRadius: call.Value("FOWVisibilityRadius") is double fowRadius ? fowRadius : 0.0) : 0u;
             Spells.Effects.EffectPackage = 0;
             Spells.Effects.EffectFourthNetId = 0;
             Spells.Effects.EffectHeightAboveGround = 0.0;
+            Spells.Effects.EffectTargetAtOrigin = false;
             // Batch 398 (Reconstruction): an unbound placemarker effect the script never removes ends with its cube. The client's bound emitter ends with its
             // unit, and this effect is sent unbound, so BbBuffRuntime.OnUnitDeath kills it when the cube's corpse goes (batch 404).
             // Batch 419 (Reconstruction, batch 418 evidence): a cube that is already dead has had its OnUnitDeath, so its effect ends with its corpse from here.
@@ -1255,6 +1284,7 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
                 if (shown is { } seconds) Spells.RunAt(Spells.CurrentTime + seconds, () => { if (_host.KilledEffects.Add(id)) Spells.Effects.KillEffect(id); });
             }
             if (sent && _host.HasFrame) _host.Frame.Effects.Add((effect, bound?.NetId ?? targetObject?.NetId ?? 0u));
+            if (id != 0u && _host.HasFrame) _createdByRun.GetOrCreateValue(_host.Frame).Add(id);
             if (call.Value("EffectIDVar") is { } idName)
             {
                 var table = call.Table("EffectIDVarTable", create: true);
@@ -1263,7 +1293,11 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
                 // it ends; the overwritten id is kept with the buff and killed when the buff goes (BbBuffRuntime.OnRemoved).
                 if (id != 0u && _host.HasFrame && _host.Frame.Buff is { } instance && ReferenceEquals(table, instance.InstanceVars) &&
                     table[idName] is double old && old > 0.0 && (uint)old != id && !_host.KilledEffects.Contains((uint)old) &&
-                    !instance.SupersededEffects.Contains((uint)old))
+                    !instance.SupersededEffects.Contains((uint)old) &&
+                    // 1.0.0.150: only an earlier stack's id. An id the same run stored and overwrote (Battle Cry's five effects in BattleCryPH, Three
+                    // Talon Strike's), or a later hook's (Volibear's lightning), is lost to the script, and Riot's server never removed those:
+                    // xen_ziou_battleCry_cas_05 0 of 458, xenZiou_ChainAttack_01 0 of 544, volibear_R_chain_lighting_01 0 of 1161 in the replays.
+                    _host.Frame.Hook == "OnBuffActivate" && !_createdByRun.GetOrCreateValue(_host.Frame).Contains((uint)old))
                     instance.SupersededEffects.Add((uint)old);
                 table[idName] = (double)id;
                 // Batch 726: the instance whose table keeps the id owns a persistent effect; its end retires one it left (BbSpellHost.RetireOwnedEffects).
@@ -1277,6 +1311,9 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
 
         bool RemovedLater(string key) => call.Value(key) is string name && _host.Router.RemovesEffectVar(_host.Frame.ScriptName, name);
     }
+
+    /// <summary>The effect ids each hook run created (BBSpellEffectCreate), while the run lives.</summary>
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<BbHookFrame, HashSet<uint>> _createdByRun = new();
 
     /// <summary>An ordinary unit whose create the wire has not sent yet. A placemarker is never premature: it is announced with its spawn
     /// (<see cref="Entity.Announced"/>), and the ball by its own projection.</summary>
@@ -1783,8 +1820,7 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
     {
         var name = unit.StatCharacterName + "BasicAttack";
         if (!Spells.Data.HasSpell(name)) return unit.MissileSpeed;
-        var spell = Spells.Data.Spell(name);
-        return BbChampionModule.CastType(spell) is 1 or 2 or 3 ? spell.MissileSpeed : 0.0;
+        return Combat.AttackMissiles150.Speed(name, Spells.Data);
     }
 
     private void CancelAutoAttack(BbCall call)
@@ -1821,22 +1857,16 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
         if (!Spells.Effects.IsReferenceReady(unit)) return;
         var loop = Flag(call, "Loop", false);
         var scaleTime = Sum(call, "ScaleTime");
-        // A held unlock (batch 912) goes out first: the client refuses a play while it still holds the lock.
-        Spells.ReleaseHeldUnlock(unit);
         // NOT RETAIL: Riot150Standup is this project's parameter (the 150 client has no script natives to read a name from). It sets the
         // flag bit Riot's 150 server sends with Kha'Zix's standup clips (SpellPackets.PlayRiot150Standup).
         Spells.Effects.PlayAnimation(unit, name, loop: loop, lockAnimation: lockAnimation,
             blend: Flag(call, "Blend", true), duration: (float)scaleTime,
             extraFlags: Flag(call, "Riot150Standup", false) ? SpellPackets.PlayRiot150Standup : 0u);
-        // Batch 912: a locked clip that ends by itself (no loop, a playback time) is remembered for the timed unlock below.
-        if (!loop && lockAnimation && scaleTime > 0.0) _lockedClips[unit.NetId] = (Spells.CurrentTime + scaleTime, unit.AnimationSerial);
-        else _lockedClips.Remove(unit.NetId);
+        if (loop && !lockAnimation && _host.Frame.Hook == "CharOnActivate" && unit.UnitType == UnitType.Hero)
+            unit.ActivationLoops.Add((name, Flag(call, "Blend", true)));
         // Reconstruction (batch 476): a looped play by a channel's hook is that channel's loop (BbScriptChannels.NoteLoop).
         if (loop) _host.Channels.NoteLoop(unit);
     }
-
-    // Batch 912: the last scripted locked clip that ends by itself, per unit: its end and the AnimationSerial right after its play.
-    private readonly Dictionary<uint, (double End, uint Serial)> _lockedClips = new();
 
     private void UnlockAnimation(BbCall call)
     {
@@ -1846,20 +1876,9 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
         // So the unlock is also that rest write (BbBuffRuntime.WriteStatus), before the wire guard: a hold must not outlive an unlock nobody sees.
         _host.Buffs.WriteStatus(unit, BbSetStatus.SetCanAttack, true, _host.HasFrame ? _host.Frame.Buff : null, _host.HasFrame ? _host.Frame.Hook : "");
         if (!Spells.Effects.IsReferenceReady(unit)) return;
-        // Batch 912 (owner, 19 November 2026: "After using Ahri W it cancels the animation after ~0.5s"): the timed unlock of the
-        // UnlockAnimation buff (AhriFoxFire adds it for 0.25 s under a 0.71 s Spell2) is held while that clip still plays and the unit
-        // stands idle: the 132 client's 0x2B always stops the clip (batch 912's client runs of 0x02, 0x03 and 0x00), so it goes out with the
-        // first order, cast or scripted play instead (SpellSystem.ReleaseHeldUnlock), and a unit left alone plays the clip to its end, as the
-        // 2011 Ahri spotlight shows. A unit walking or attacking is unlocked at once, as before; so is every other unlock (a dash's end).
-        // Reconstruction: the retail server's unlock is server code (the 126 client's copy of it sends the stop at once and fades the clip).
-        if (_host.HasFrame && _host.Frame is { Hook: "OnBuffDeactivate", Buff.Name: "UnlockAnimation" } && _lockedClips.Remove(unit.NetId, out var clip) &&
-            clip.Serial == unit.AnimationSerial && Spells.CurrentTime < clip.End - 0.05 && unit.Alive &&
-            unit.Waypoints.Count == 0 && unit.Target is null && unit.ForcedMove is null && unit.AttackTarget is null && unit.PendingCast is null)
-        {
-            unit.AnimationLocked = false;
-            Spells.HoldUnlock(unit, clip.End);
-            return;
-        }
+        // 1.0.0.150: the timed unlock of the UnlockAnimation buff goes out when it runs, over an idle unit too. The 132 server held it while the
+        // clip played (batch 912, Fox-Fire cut at 0.5 s), at a time when the blend bit was written inverted and a blended unlock cut the clip
+        // (SpellPackets.StopAnimation). Riot's 150/151 servers sent it for all 455 Fox-Fire gestures, 0 to 0.52 s after the cast.
         // The unlock native clears the animation lock (the 0x2B unlock the dashes already use).
         Spells.Effects.StopAnimation(unit, Flag(call, "Blend", true));
     }

@@ -179,14 +179,11 @@ public static class BbSivirChecks
         }
         NearF32(Mitigated(raw, foeArmor), foe[0].Dealt, "Spiral Blade's damage is physical: mitigated by the armour");
         NearF32(Mitigated(raw * 0.8, minionArmor), minions[0].Dealt, "the minion's first hit");
-        // Timing: the missile leaves when the windup ends and flies at 1350; a unit is met when the line's contact radius (the line
-        // width plus the unit's own radius) reaches it, like the hand-written line missiles.
-        var foeReach = 90.0 + match.Foe.CombatRadius;
-        var minionReach = 90.0 + minion.CombatRadius;
-        TestAssert.Near(windup + (300.0 - foeReach) / 1350.0, foe[0].At - cast, 0.07, "out: the Foe, 300 away");
-        TestAssert.Near(windup + (800.0 - minionReach) / 1350.0, minions[0].At - cast, 0.07, "out: the minion, 800 away");
-        TestAssert.Near(windup + 1175.0 / 1350.0 + (375.0 - minionReach) / 1350.0, minions[1].At - cast, 0.07, "back: the minion again");
-        TestAssert.Near(windup + 1175.0 / 1350.0 + (875.0 - foeReach) / 1350.0, foe[1].At - cast, 0.07, "back: the Foe again");
+        // Timing: the missile leaves when the windup ends and flies at 1350; a unit is met as the head passes its centre (LineContact).
+        TestAssert.Near(windup + 300.0 / 1350.0, foe[0].At - cast, 0.07, "out: the Foe, 300 away");
+        TestAssert.Near(windup + 800.0 / 1350.0, minions[0].At - cast, 0.07, "out: the minion, 800 away");
+        TestAssert.Near(windup + 1175.0 / 1350.0 + 375.0 / 1350.0, minions[1].At - cast, 0.07, "back: the minion again");
+        TestAssert.Near(windup + 1175.0 / 1350.0 + 875.0 / 1350.0, foe[1].At - cast, 0.07, "back: the Foe again");
         TestAssert.True(foe[0].At < minions[0].At && minions[0].At < minions[1].At && minions[1].At < foe[1].At, "out in order, back in reverse");
         TestAssert.Equal(0, match.Runtime.Spells.SharedProjectiles.Count, "the missile has come home and is gone");
         TestAssert.Equal(0, HitsOn(match, "Ally").Count + HitsOn(match, "Sivir").Count, "friends and the caster are not hit");
@@ -207,6 +204,23 @@ public static class BbSivirChecks
         match.Advance(1.2);
         var back = new[] { d, c, b, a }.Select(unit => HitsOn(match, unit.Name).Last().Raw / raw).ToArray();
         TestAssert.Equal([0.4096, 0.4, 0.4, 0.4], back.Select(value => Math.Round(value, 6)).ToArray(), "the way back decays on, to the 40 percent floor");
+    }
+
+    /// <summary>1.0.0.150: no unit past the end of a line is hit (LineContact, Riot's 150/151 replays), on its way back either.</summary>
+    [Check("scripting.bb-sivir-q-does-not-hit-a-unit-past-the-turn")]
+    public static void TheBladeDoesNotHitPastItsTurn()
+    {
+        var range = GameData.Default.Spell("SpiralBladeMissile").LineRangeAt(1);
+        foreach (var (beyond, hits) in new[] { (-20.0, 2), (10.0, 0), (30.0, 0), (45.0, 0) })
+        {
+            using var match = new Match("Sivir");
+            match.Learn(1);
+            match.Refill();
+            match.Foe.Position = new Position2(7000 + range + beyond, 7000);
+            TestAssert.True(match.Cast(0, null, at: new Position2(8000, 7000)), "Q cast");
+            match.Advance(2.5);
+            TestAssert.Equal(hits, HitsOn(match, "Foe").Count, $"hits on a unit {beyond} past the turn");
+        }
     }
 
     private static double ChampionSpellSupportLineWidth(SpellData data) =>

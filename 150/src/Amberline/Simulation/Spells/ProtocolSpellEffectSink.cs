@@ -196,6 +196,10 @@ public sealed class ProtocolSpellEffectSink : ISpellEffectSink
         // The shipped script's CastTime global comes first (Jarvan IV: GameData.SpellScriptCastTime).
         var cast = _data.SpellScriptCastTime(name) ?? (overrideCast != 0.0 ? overrideCast : 0.5 * (1.0 + Number("SpellData*DelayCastOffsetPercent")));
         if (channel > 0.0) return info with { DesignerCastTime = (float)cast, DesignerTotalTime = (float)(cast + channel) };
+        // The 1.0.0.150 records can hold the channel themselves. VarusQ's does (1.25), the one champion spell with it: Riot's answers for it are
+        // 0.125 / 1.375 (863 of 863 in the 151/152 replays), ours went out as 0.125 / 0.5. Its hold is VarusQ.lua's own, not an engine channel.
+        var recordChannel = Number("SpellData*ChannelDuration");
+        if (recordChannel > 0.0) return info with { DesignerCastTime = (float)cast, DesignerTotalTime = (float)(cast + recordChannel) };
         // A total time shorter than the cast time is raised to it. The 150 records with a total below their cast time (no channel) are the four
         // Kha'Zix evolutions (OverrideCastTime 2.0, DelayTotalTimePercent -0.5: 2.0 / 1.0), ShacoBoxSpell (0.25 / 0.1) and XerathLocusOfPower
         // (0.75 / 0); Riot's 150/151 replays send them as 2.0 / 2.0 (7 of 7), 0.25 / 0.25 (1225 of 1225) and 0.75 / 0.75 (20 of 20). Our 1.0
@@ -468,7 +472,7 @@ public sealed class ProtocolSpellEffectSink : ISpellEffectSink
         Enqueue(SpellPackets.SetAnimationStates(unit.NetId, states));
 
     public void SetAutoAttackSpellSlot(Entity unit, int slot) =>
-        Enqueue(SpellPackets.SetAutoAttackSpellSlot(unit.NetId, slot));
+        Enqueue(SpellPackets.SetAutoAttackSpellSlot(unit.NetId, slot, slot < 0 ? null : unit.CritAttackOverride150?.Slot));
 
     public void SendDash(Entity unit, Position2 start, Position2 destination,
         double speed, double gravity, long syncId, uint followNetId = 0,
@@ -805,6 +809,9 @@ public sealed class ProtocolSpellEffectSink : ISpellEffectSink
     /// <inheritdoc />
     public double EffectHeightAboveGround { get; set; }
 
+    /// <inheritdoc/>
+    public bool EffectTargetAtOrigin { get; set; }
+
     /// <summary>The 150 fourth net id recorded for an effect, 0 for none (Patch150Units.FxFourthOfEffect).</summary>
     public uint FourthOf(uint effectNetId) => _fourths.TryGetValue(effectNetId, out var unit) ? unit : 0;
 
@@ -868,6 +875,7 @@ public sealed class ProtocolSpellEffectSink : ISpellEffectSink
         // explicit ownerPosition, and leave unbound effects' legacy field alone.
         var targetObjectPosition = ownerPosition ??
             (targetNetId != 0 ? target : null) ?? position;
+        var targetAtOrigin = EffectTargetAtOrigin;
         var packet = CreatePacket(effectName, position, target, targetObjectPosition);
         if (_queue is IReplicationIntentQueue typed)
         {
@@ -920,8 +928,9 @@ public sealed class ProtocolSpellEffectSink : ISpellEffectSink
             // stem is the name the create can resolve to.
             var hashName = GameData.ParticleStem(name);
             return FxPackets.CreateGroup(SpellPackets.BuffNameHash(hashName), effect,
-                position: source, bounds: _bounds, heightProvider: atOrigin ? static (_, _) => 0f : height,
-                targetPosition: targetPoint, ownerPosition: targetAnchor,
+                position: source, bounds: _bounds, heightProvider: atOrigin ? static (_, _) => 0f
+                    : targetAtOrigin ? (x, z) => x == 0.0 && z == 0.0 ? 0.0 : height(x, z) : height,
+                targetPosition: targetAtOrigin ? default(Position2) : targetPoint, ownerPosition: targetAnchor,
                 targetNetId: targetNetId, bindNetId: bindNetId, flags: flags,
                 direction: direction,
                 boneHash: boneName is null ? 0 : SpellPackets.BuffNameHash(boneName),
@@ -1125,6 +1134,8 @@ public sealed class ProtocolSpellEffectSink : ISpellEffectSink
                 WireDuration(buff), buff.CasterNetId, checked((byte)Math.Max(0, count)),
                 IsHidden: buff.HiddenOnClientByte, RunningTime: WireRunning(buff)))
             : SpellPackets.RemoveBuff(unit.NetId, checked((byte)buff.Slot), nameHash);
+        if (added && buff.Payload.WireMeetsLapsed) packet = packet.AsLapsedBuffRenewal();
+        if (added && buff.Payload.RenewsByCount150 == true) packet = packet.AsCountRenewal();
         // Batch 405: a toggle carrier's add names the slot it toggles, so the delivery can send it behind that slot's swap.
         if (added && buff.Payload.ToggleSlot is { } toggleSlot) _queue.EnqueueToggleCarrier(packet, unit.NetId, toggleSlot);
         else Enqueue(packet);

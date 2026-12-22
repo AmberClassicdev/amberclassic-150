@@ -93,6 +93,9 @@ public sealed partial class UtilityBrain
             : o.Allies.Where(a => !a.Dead && !a.Jungler && a.Class == ChampionClass.Marksman)
                 .OrderBy(a => Distance(a.Position, me.Position)).FirstOrDefault();
         if (carry is null) return null;
+        // The lane phase over, the team's errand comes first: it walked home behind a recalling carry while the others were at a turret.
+        if (Minded(o) && !o.Mind!.Laning && (carry.Recalling || Distance(carry.Position, o.OwnFountain) < 2500.0 ||
+                o.Mind.OrdersOf(carry.Id) is var with && (with.Kind != _errand.Kind || with.Lane != _errand.Lane))) return null;
         var nearby = Distance(me.Position, carry.Position) <= SupportTether;
         if (InLaningPhase(o) &&
             (!nearby || Distance(LanePoint(o, Progress(o, carry.Position)), carry.Position) > 900.0 || Distance(carry.Position, o.OwnFountain) <= 3500.0))
@@ -122,6 +125,8 @@ public sealed partial class UtilityBrain
     // server.bot.human.footwork: a goal that moves at most ShiftStep from the one it stands within ShiftAt of is followed ShiftPause to
     // ShiftPause + ShiftSpread seconds after the last such shift it followed.
     private const double ShiftStep = 300.0, ShiftAt = 200.0, ShiftPause = 0.4, ShiftSpread = 1.2;
+
+    private const double StandingGap = 0.35;
 
     private ulong _rng;
     private bool _personaDrawn;
@@ -239,6 +244,10 @@ public sealed partial class UtilityBrain
             _turn = null;
             Take(o, turn, ref fresh);
         }
+        // 1.0.0.150 (owner, 21 December 2026: bots stuck, junglers struggling): the walk it clicked is over and it still wants to be elsewhere:
+        // the hand's idle gaps (up to 3 s) left it standing in the open between two clicks, every few hundred units of a jungle path.
+        if (_intent is { Kind: BrainActionKind.Move } on && me.Path.Count == 0 && !me.Immobile && Distance(me.Position, on.Point) > 200.0)
+            _nextClick = Math.Min(_nextClick, Math.Max(o.Time, _lastClick + StandingGap));
         if (cast)
             // The hand that just pressed a key does not click on the same instant (a move now would end the cast).
             _nextClick = Math.Max(_nextClick, o.Time + (2 + (int)(Next() % 3)) * HandTick);

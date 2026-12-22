@@ -22,11 +22,11 @@ public static class BbGangplankChecks
     public static void ModuleReadsTheClosureAndTheRankRules()
     {
         var module = new BbChampionModule("Gangplank");
-        foreach (var name in new[] { "CharScriptGangplank", "Parley", "RemoveScurvy", "RaiseMorale", "RaiseMoraleTeamBuff", "CannonBarrage", "CannonBarrageBall", "Scurvy", "ScurvyStrike", "PirateScurvy" })
+        foreach (var name in new[] { "CharScriptGangplank", "Parley", "RemoveScurvy", "RaiseMorale", "RaiseMoraleTeamBuff", "CannonBarrage", "CannonBarrageBall", "Scurvy", "ScurvyStrike" })
             TestAssert.True(module.ScriptNames.Contains(name, StringComparer.OrdinalIgnoreCase), $"{name} is in the closure");
         var closure = new BbScriptResolver(GameData.Default.Paths).Resolve("Gangplank");
         TestAssert.Equal(0, closure.Diagnostics.Count, "the closure resolves cleanly");
-        TestAssert.Equal(32, closure.ScriptNames.Count(), "the closure is 32 scripts (CannonBarrageAoE is not reached: no script of his names it)");
+        TestAssert.Equal(33, closure.ScriptNames.Count(), "the closure is 33 scripts (CannonBarrageAoE is not reached: no script of his names it)");
 
         var hero = new Entity { ChampionName = "Gangplank" };
         TestAssert.Equal(["Parley", "RemoveScurvy", "RaiseMorale", "CannonBarrage"], Enumerable.Range(0, 4).Select(slot => module.SpellName(hero, slot)).ToArray(),
@@ -118,6 +118,7 @@ public static class BbGangplankChecks
         var killed = match.Hero.Gold - second;
         TestAssert.True(!victim.Alive, "the shot kills the minion");
         TestAssert.Near(4.0, killed - living, 1e-6, "the kill adds the rank-one gold (4) and nothing else");
+        TestAssert.Near(4.0, match.Hero.ScriptSpellTooltips[0][1], 1e-6, "and the tooltip's Total Gold Plundered (@f2@)");
         TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed: " + Failures(match));
     }
 
@@ -161,7 +162,7 @@ public static class BbGangplankChecks
         match.Refill();
         match.Hero.Health = 300.0; // a level-one bar is 576 (the health is clamped to it)
         match.Advance(0.5);
-        TestAssert.True(Buff(match.Hero, "PirateScurvy") is not null, "Remove Scurvy is ready, so its marker is on");
+        TestAssert.True(Buff(match.Hero, "RemoveScurvy") is not null, "Remove Scurvy is ready, so its marker is on");
         match.Runtime.Buffs.AddBuff(match.Hero, "AcceptanceStun", BuffType.Stun, 10.0, match.Foe.NetId, canMitigateDuration: false);
         match.Runtime.Buffs.AddBuff(match.Hero, "AcceptanceSlow", BuffType.Slow, 10.0, match.Foe.NetId, canMitigateDuration: false);
         var before = match.Hero.Health;
@@ -171,7 +172,7 @@ public static class BbGangplankChecks
         TestAssert.True(Buff(match.Hero, "AcceptanceSlow") is null, "the slow is removed");
         // Half a second of health regeneration (about 0.5) lands in the same window: the heal itself is 80.
         TestAssert.Near(80.0, match.Hero.Health - before, 1.0, $"the heal is 80 at rank one (no ability power): before {before}, after {match.Hero.Health}, W level {match.Hero.SpellRanks[1]}");
-        TestAssert.True(Buff(match.Hero, "PirateScurvy") is null, "the marker is spent");
+        TestAssert.True(Buff(match.Hero, "RemoveScurvy") is null, "the marker is spent");
         TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed: " + Failures(match));
     }
 

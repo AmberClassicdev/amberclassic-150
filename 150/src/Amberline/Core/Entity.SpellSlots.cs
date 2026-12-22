@@ -72,6 +72,12 @@ public sealed partial class Entity
     public SpellSlotSeals SpellSeals { get; } = new();
 
     /// <summary>
+    /// The looping animations the character script's <c>CharOnActivate</c> played (name, blend). Heroes are activated before any client is
+    /// connected, so the plays reach nobody: the map-ready burst sends them after StartGame (Renekton's shoulder pads, Zilean's clock).
+    /// </summary>
+    public List<(string Name, bool Blend)> ActivationLoops { get; } = [];
+
+    /// <summary>
     /// Targeting types a script set with <c>BBSetTargetingType</c> (the slot's override targeting type; the stock
     /// <c>GetTargetingType</c> answers it before the spell data's own type): champion spellbook slot to <c>ttype_e</c> 0-10. A slot with
     /// no entry has the spell's own <c>TargettingType</c>.
@@ -150,5 +156,6 @@ public sealed partial class Entity
     public Dictionary<int, double> ScriptSlotReadyAt { get; } = new();
 }
 
-/// <summary>A character-data layer a script pushed on a unit: the id the client stack knows it by, the model and whether it carried its spells.</summary>
-public sealed record ScriptCharacterLayer(uint Id, string SkinName, bool OverrideSpells);
+/// <summary>A character-data layer a script pushed on a unit: the id the client stack knows it by, the model, whether it carried its spells and
+/// the gameplay radius of the model's record (null: the unit keeps its own; <c>HitRadius</c>).</summary>
+public sealed record ScriptCharacterLayer(uint Id, string SkinName, bool OverrideSpells, double? CombatRadius = null);

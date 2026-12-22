@@ -51,6 +51,8 @@ internal sealed class ProductionMatchGraph
     public required PetAiService Pets { get; init; }
     public required MinionAiSystem Minions { get; init; }
     public required WaveScheduler Waves { get; init; }
+    public JungleScheduler? Jungle { get; init; }
+    public Amberline.Simulation.Maps.TwistedTreelineScript? Treeline { get; init; }
     public required ProductionSimulationSpeed SimulationSpeed { get; init; }
     public CollisionDiagnosticSink? MovementTrace { get; init; }
     public FidelityTrace? FidelityTrace { get; init; }
@@ -695,6 +697,7 @@ internal static class ProductionMatchComposition
         session.GroundHeight = point => navigation.HeightAt(point);
         // Batch 691b: a returning client is sent the level script's input locks again.
         session.ScriptInputLocks = () => level.InputLocks;
+        chat.Clock = () => session.Started ? session.ClockPacket((float)(session.HudTime ?? 0.0)) : null;
         holder.Session = session;
         // NOT RETAIL: production safety (the same contract as BbHookRouter.Fail). A script that raises loses that one
         // hook run and writes an ERROR record; the match keeps going.
@@ -1010,7 +1013,7 @@ internal static class ProductionMatchComposition
             pets, boxes, shopModel, passives, heroOrders, bots, fidelityTrace,
             visibilityBaseline, minionFidelity, collisionTrace)
         {
-            ApplyDeferredOrders = () => { gameplay.PlayDueEmotes(); gameplay.ApplyQueuedWindupOrders(); gameplay.StartDueCaptures(); },
+            ApplyDeferredOrders = () => { gameplay.PlayDueEmotes(); gameplay.ApplyQueuedWindupOrders(); gameplay.StartDueCaptures(); spells.EndStep(); },
             PlaytestDiagnostics = playtest,
             Quests = quests,
             MapScript = training is not null ? training.Tick : treeline is not null ? treeline.Tick : null,
@@ -1035,6 +1038,12 @@ internal static class ProductionMatchComposition
                 (seat, unit) => unit.Team == seat.Team || TeamSight(seat.Team, unit))
             {
                 TuningSource = tuning.Source,
+                SightNow = team =>
+                {
+                    var providers = VisibilityRules.BuildTeamProviders(world, team, delivery.Balls, holder.TeamSightAdditions);
+                    return unit => unit.Team == team || VisibilityRules.RevealsEntity(world, team, environment, providers,
+                        point => holder.ItemVision.RevealsStealthAt(team, point), unit);
+                },
                 // NOT SUNDIAL (Amber Classic, owner, 18 December 2026): what past games taught the bots about their attacks.
                 Memory = new Amberline.Simulation.Bots.Brains.BotMemory(Amberline.Simulation.Bots.Brains.BotMemory.Find(logFolder)),
                 Height = point => navigation.HeightAt(point),
@@ -1042,7 +1051,9 @@ internal static class ProductionMatchComposition
                 Map = mapId,
                 Treeline = treeline,
                 Brush = Amberline.Simulation.Bots.Brains.BrainSeats.BrushPatches(navigation),
-                Walkable = point => navigation.IsMovementWalkable(point),
+                // 1.0.0.150 (owner, 21 December 2026: "use the grid for the bots"): the floor a champion's path can use, 65 off the walls, not the
+                // bare floor: a waypoint picked in that margin ended the path short of it, and the bot stood there for seconds.
+                Walkable = point => navigation.IsPathingWalkable(point),
                 People = session.Participants.Where(seat => !seat.IsBot).ToList(),
                 CanShop = shopModel.CanShop,
                 ShopFor = hero => new Amberline.Simulation.Bots.Brains.CatalogShop(catalog, hero, data.Paths,
@@ -1064,6 +1075,7 @@ internal static class ProductionMatchComposition
             };
             // Amber Classic: the persons' chat lines reach the brains (gank requests, "gj" / "gg").
             chat.Heard = brainSeats.Hear;
+            session.MapPinged = brainSeats.Pinged;
             var botSeats = session.Participants.Where(seat => seat.IsBot).ToList();
             foreach (var team in botSeats.GroupBy(seat => seat.Team))
             {
@@ -1092,7 +1104,7 @@ internal static class ProductionMatchComposition
                 for (var k = 0; k < members.Count; k++)
                 {
                     Amberline.Simulation.Bots.Brains.IBrain brain = brainKind == "utility"
-                        ? new Amberline.Simulation.Bots.Brains.UtilityBrain(unchecked((uint)members[k].PlayerId), tuning[members[k].BotProfile])
+                        ? new Amberline.Simulation.Bots.Brains.UtilityBrain(unchecked((uint)members[k].PlayerId), tuning[members[k].BotProfile, Amberline.Simulation.Bots.Brains.BotTuning.ModeOf(mapId, aram)])
                         : new Amberline.Simulation.Bots.Brains.MinimalBrain();
                     // The jungler keeps the mid lane's route for its walks home and for its lane play after twenty minutes.
                     // The Twisted Treeline has no mid lane: its jungler keeps the top lane's route (0).
@@ -1156,7 +1168,7 @@ internal static class ProductionMatchComposition
             Session = session, SessionMovement = sessionMovement,
             SessionCombat = sessionCombat, SessionEffects = sessionEffects,
             Tibbers = tibbers, Clones = clones, Pets = pets,
-            Minions = minions, Waves = waves,
+            Minions = minions, Waves = waves, Jungle = scheduler, Treeline = treeline,
             SimulationSpeed = speed,
             MovementTrace = collisionTrace, FidelityTrace = fidelityTrace,
         };

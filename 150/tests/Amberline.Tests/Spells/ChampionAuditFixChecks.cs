@@ -82,7 +82,7 @@ public static partial class ChampionLiveRegressionChecks
         TestAssert.Near(5, ally.Experience, 0, "NID-04: immediate grant includes the 500-unit boundary");
         Advance(match, 4.8);
         TestAssert.Near(5, ally.Experience, 0);
-        Advance(match, .3);
+        Advance(match, .5);     // on the match's 0.26 s pass
         TestAssert.Near(10, ally.Experience, 0, "five-second grant");
         ally.Level = hero.Level; Advance(match, 5);
         TestAssert.Near(10, ally.Experience, 0, "equal-level ally is excluded");
@@ -452,7 +452,8 @@ public static partial class ChampionLiveRegressionChecks
         match.CastGround(0, hero.Position, 2);
         // The script's SelfExecute runs when the windup ends, ahead of the bubble aging of the same spell tick: in 0.01 s steps the bubble is made in
         // the last step and loses at most that step (one 0.25 s step would age it by the whole 0.25 s, the old module made it after the aging).
-        for (var step = 0; step < 25; step++) SpellStep(match, .01);
+        // The windup counts from the cast packet, one 1/30 s step after the press (SpellSystem.WindupLead).
+        for (var step = 0; step < 40 && runtime.World.TimedVisionBubbles.All(value => mapBubbles.Contains(value.BubbleId)); step++) SpellStep(match, .01);
         // DEV-06, 27 Sept 2026 base-game sweep: preserve the shrine provider during this mutation.
         var bubble = runtime.World.TimedVisionBubbles.Single(value => !mapBubbles.Contains(value.BubbleId));
         var bubbleIndex = runtime.World.TimedVisionBubbles.IndexOf(bubble);
@@ -859,7 +860,8 @@ public static partial class ChampionLiveRegressionChecks
                 Math.Sin(2.0 * Math.PI * roll) * sampledRadius);
             var expectedClone = runtime.Navigation.ClosestSummonPlacement(sampledClone, runtime.Movement.MovementRadius(hero));
             match.Cast(0, 3, hero);
-            Advance(match, .52);
+            // The clone comes on Shaco's pass after HallucinateApplicator's 0.25 s: 0.26 to 0.51 s after the cast frame on Riot's servers (40 casts, 150/151).
+            Advance(match, .8);
             var clone = runtime.World.Entities.Values.Single(unit =>
                 unit.Kind == EntityKind.ShacoClone && unit.Alive);
             TestAssert.True(runtime.Navigation.IsWalkable(hero.Position) &&

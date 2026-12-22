@@ -5,7 +5,7 @@
 -- {{pp|3|10|20|30|1|7|13}} energy"). Then the passive waits 9 s (V1.0.0.140b) on ShenWayOfTheNinjaCooldown.
 TargetExecuteBuildingBlocks = {
   { Function = BBIf, Params = { Src1Var = "Target", CompareOp = CO_IS_TYPE_AI }, SubBlocks = {
-    { Function = BBSpellEffectCreate, Params = { BindObjectVar = "Target", EffectName = "globalhit_red.troy", Flags = 0, TargetObjectVar = "Target",
+    { Function = BBSpellEffectCreate, Params = { BindObjectVar = "Target", PosVar = "Target", EffectName = "globalhit_red.troy", Flags = 0, TargetObjectVar = "Owner",
       SpecificUnitOnlyVar = "Owner", SpecificTeamOnly = TEAM_UNKNOWN, UseSpecificUnit = false, FOWTeam = TEAM_UNKNOWN, FOWVisibilityRadius = 0,
       SendIfOnScreenOrDiscard = true, FollowsGroundTilt = false, FacesTarget = false } },
   } },
@@ -34,8 +34,9 @@ TargetExecuteBuildingBlocks = {
   -- The marker's BuffOnHitUnit runs after this on the same hit: it skips the hit that started the timer (CharVars KiStruckAt).
   { Function = BBGetGameTime, Params = { SecondsVar = "KiNow" } },
   { Function = BBSetVarInTable, Params = { DestVar = "KiStruckAt", DestVarTable = "CharVars", SrcVar = "KiNow" } },
-  { Function = BBSpellBuffAdd, Params = { TargetVar = "Attacker", AttackerVar = "Attacker", BuffName = "ShenWayOfTheNinjaCooldown", BuffAddType = BUFF_REPLACE_EXISTING,
-    StacksExclusive = true, BuffType = BUFF_Internal, MaxStack = 1, NumberOfStacks = 1, Duration = 9, BuffVarsTable = "NextBuffVars", TickRate = 0,
+  { Function = BBMath, Params = { Src1Var = "KiNow", Src1Value = 0, Src2Value = 9, DestVar = "KiReadyAt", DestVarTable = "CharVars", MathOp = MO_ADD } },
+  { Function = BBSpellBuffAdd, Params = { TargetVar = "Attacker", AttackerVar = "Attacker", BuffName = "ShenWayOfTheNinjaCooldown", BuffAddType = BUFF_STACKS_AND_RENEWS,
+    StacksExclusive = true, BuffType = BUFF_CombatEnchancer, MaxStack = 9, NumberOfStacks = 9, Duration = 25000, BuffVarsTable = "NextBuffVars", TickRate = 0,
     CanMitigateDuration = false, IsHiddenOnClient = false } },
 }
 PreLoadBuildingBlocks = {

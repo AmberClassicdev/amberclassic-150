@@ -497,12 +497,11 @@ public static class CombatChecks
             { AttackRange = 750, Radius = 88.4, CombatRadius = 88.4 };
         foreach (var type in new[] { UnitType.Hero, UnitType.Minion, UnitType.Turret, UnitType.Structure })
         {
+            // 1.0.0.150: edge to edge on the gameplay radii, like every other attacker; the pathing radius (31) has no part in it.
             var target = new Entity { UnitType = type, Radius = 31, CombatRadius = 80 };
-            var expected = 750 + 31 + (type is UnitType.Turret or UnitType.Structure ? 88.4 : 3);
-            TestAssert.Equal(expected, CombatService.AttackReach(turret, target));
-            target.CombatRadius += 50;
-            turret.CombatRadius += 50;
-            TestAssert.Equal(expected, CombatService.AttackReach(turret, target));
+            var expected = 750 + 88.4 + 80;
+            TestAssert.Near(expected, CombatService.AttackReach(turret, target), 1e-9);
+            expected = CombatService.AttackReach(turret, target);
             target.Position = new(expected, 0);
             TestAssert.True(CombatService.InRange(turret, target));
             target.Position = new(expected + .01, 0);
@@ -572,14 +571,14 @@ public static class CombatChecks
     {
         var rows = new (TurretTier Tier, Team Team, string Character, double ShippedRange, double EngineRange)[]
         {
-            (TurretTier.Outer, Team.Order, "OrderTurretNormal", 750.0, 800.0),
-            (TurretTier.Outer, Team.Chaos, "ChaosTurretWorm", 750.0, 800.0),
-            (TurretTier.Inner, Team.Order, "OrderTurretNormal2", 750.0, 800.0),
-            (TurretTier.Inner, Team.Chaos, "ChaosTurretWorm2", 750.0, 800.0),
-            (TurretTier.Inhibitor, Team.Order, "OrderTurretDragon", 750.0, 800.0),
-            (TurretTier.Inhibitor, Team.Chaos, "ChaosTurretGiant", 750.0, 800.0),
-            (TurretTier.Nexus, Team.Order, "OrderTurretAngel", 750.0, 800.0),
-            (TurretTier.Nexus, Team.Chaos, "ChaosTurretNormal", 750.0, 800.0),
+            (TurretTier.Outer, Team.Order, "OrderTurretNormal", 750.0, 750.0),
+            (TurretTier.Outer, Team.Chaos, "ChaosTurretWorm", 750.0, 750.0),
+            (TurretTier.Inner, Team.Order, "OrderTurretNormal2", 750.0, 750.0),
+            (TurretTier.Inner, Team.Chaos, "ChaosTurretWorm2", 750.0, 750.0),
+            (TurretTier.Inhibitor, Team.Order, "OrderTurretDragon", 750.0, 750.0),
+            (TurretTier.Inhibitor, Team.Chaos, "ChaosTurretGiant", 750.0, 750.0),
+            (TurretTier.Nexus, Team.Order, "OrderTurretAngel", 750.0, 750.0),
+            (TurretTier.Nexus, Team.Chaos, "ChaosTurretNormal", 750.0, 750.0),
             // Batch 204: the fountain shrines engage at their shipped 2250 (Data*AttackRange and Data*AcquisitionRange, read
             // like the lane turrets'). The owner's 1250 of batch 11 is withdrawn by the owner decision of 25 October 2026.
             // 1.0.0.150 ships 1250 for both shrine ranges (1.0.0.132: 2250).
@@ -600,7 +599,8 @@ public static class CombatChecks
             TestAssert.Equal(engine, stats.AcquisitionRange, $"{name} engine AcquisitionRange never exceeds its attack reach");
         }
         // Game 584's ".mark": Ezreal (radius 65) at (12645, 4165), the Chaos outer turret at (13459.6, 4284.2), about 823 apart.
-        // With 750 the reach was 818 and the turret held its fire; with the owner's 800 it is 868.
+        // The 750 counted to 65 + 3 past his centre was 818 and the turret held its fire (the owner's 800 stood in for it). Riot's rule
+        // counts it from the turret's edge: 750 + 88.4 + 65 = 903.
         var chaos = TurretRules.StatsFor(TurretTier.Outer, Team.Chaos, GameData.Default);
         var tower = new Entity(1, EntityKind.Turret, UnitType.Turret, Team.Chaos, new Position2(13459.6, 4284.2))
             { AttackRange = chaos.AttackRange, AcquisitionRange = chaos.AcquisitionRange, Radius = 88.4, CombatRadius = 88.4 };
@@ -617,7 +617,7 @@ public static class CombatChecks
             var world = new WorldState();
             var definition = MapDefinitions.Turrets.Single(t => t.Team == team && t.Tier == TurretTier.Fountain);
             var shrine = world.Register(new Entity(1, EntityKind.Turret, UnitType.Turret, team,
-                new(7000, 7000)) { Name = definition.Name });
+                new(7000, 7000)) { Name = definition.Name, CombatRadius = 88.4 });
             TurretRules.Initialize(shrine, 1, GameData.Default);
             // DEV-02: both shipped shrine inibins explicitly store both fields: 2250 in 1.0.0.132, 1250 in 1.0.0.150.
             var shipped = GameData.Default.Champion(team == Team.Order ? "OrderTurretShrine" : "ChaosTurretShrine");
@@ -642,13 +642,12 @@ public static class CombatChecks
             combat.CombatTick(4, regenerate: false);
             combat.CombatTick(0.05, regenerate: false);
             TestAssert.Equal(4000.0, target.Health, "shrine retains 1000 true damage");
-            // Batch 354 (owner, 26 October 2026): the shipped admission (AttackRange, target radius and three units) is capped by the
-            // shrine's perception bubble, 1350 centre to centre (CombatService.FountainSightCap). With the 1.0.0.150 1250 the admission,
-            // 1250 + 65 + 3 = 1318, is inside the bubble and sets the boundary.
-            TestAssert.Equal(1318.0, CombatService.AttackReach(shrine, target), "1.0.0.150: the shipped range, under the 1350 bubble");
-            target.Position = new(7000 + 1318, 7000);
+            // Batch 354 (owner, 26 October 2026): the reach is capped by the shrine's perception bubble, 1350 centre to centre
+            // (CombatService.FountainSightCap). 1.0.0.150: 1250 + 88.4 + 65 = 1403 is past it. Riot's 151 shrines (9 shots) fired to 1351.
+            TestAssert.Equal(1350.0, CombatService.AttackReach(shrine, target), "1.0.0.150: the 1350 bubble caps the edge-to-edge 1403");
+            target.Position = new(7000 + 1350, 7000);
             TestAssert.True(combat.CanAttack(shrine, target), "the boundary is inclusive");
-            target.Position = new(7000 + 1319, 7000);
+            target.Position = new(7000 + 1351, 7000);
             TestAssert.False(combat.CanAttack(shrine, target));
             TestAssert.True(combat.AcquireTurretTarget(shrine) is null);
             shrine.AttackCooldown = 0;
@@ -657,8 +656,8 @@ public static class CombatChecks
     }
 
     // Batch 354 (owner, 26 October 2026): the boundary is the shrine's perception bubble, 1350 centre to centre, inside its shipped 2250
-    // reach (the check was combat.shrine-1250-boundary, then combat.shrine-2250-boundary in batch 204). 1.0.0.150 ships 1250, so there the
-    // shipped reach (1318 with the admission) is the boundary.
+    // reach (the check was combat.shrine-1250-boundary, then combat.shrine-2250-boundary in batch 204). 1.0.0.150 ships 1250, whose
+    // edge-to-edge reach (1403 on a champion) is past the bubble too.
     [Check("combat.shrine-perception-bubble-boundary")]
     public static void ShrineRangeBoundaryGatesAcquisitionRetentionAndRetaliation()
     {
@@ -668,7 +667,7 @@ public static class CombatChecks
             var world = new WorldState();
             var definition = MapDefinitions.Turrets.Single(t => t.Team == team && t.Tier == TurretTier.Fountain);
             var shrine = world.Register(new Entity(1, EntityKind.Turret, UnitType.Turret, team,
-                definition.Position) { Name = definition.Name });
+                definition.Position) { Name = definition.Name, CombatRadius = 88.4 });
             TurretRules.Initialize(shrine, 1, GameData.Default);
             var target = world.Register(new Entity(2, EntityKind.Hero, UnitType.Hero,
                 MinionDefinitions.Opposing(team), shrine.Position)
@@ -678,14 +677,11 @@ public static class CombatChecks
             var transport = new TestTransport();
             var combat = new CombatService(world, new TestHooks(), transport, new FixedRandomSource(.5));
             var direction = team == Team.Order ? 1 : -1;
-            // Batch 354: the bubble (1350) caps the shipped AttackRange with its target-radius and +3 admission. In 1.0.0.132 the
-            // shipped 2250 was past the cap and the cap set the boundary; the 1.0.0.150 1250 (1318 with the admission) is inside it,
-            // so the shipped range sets the boundary and the cap changes nothing.
+            // Batch 354: the bubble (1350) caps the reach.
             var bubble = Amberline.Network.Replication.VisibilityRules.TerrainVisionRange(shrine);
             TestAssert.Equal(1350.0, bubble, "the shrine's CharacterData PerceptionBubbleRadius (absent, default 1350)");
-            var reach = shrine.AttackRange + target.Radius + 3;
-            TestAssert.Equal(1318.0, reach, "1.0.0.150: 1250 + 65 + 3");
-            TestAssert.True(reach < bubble, "the shipped range, not the cap, sets the boundary");
+            var reach = bubble;
+            TestAssert.True(shrine.AttackRange + shrine.CombatRadius + target.CombatRadius > bubble, "the cap, not the shipped range, sets the boundary");
             target.Position = shrine.Position + new Position2(direction * (reach + 1), 0);
             TestAssert.False(combat.CanAttack(shrine, target));
             TestAssert.True(combat.AcquireTurretTarget(shrine) is null);
@@ -773,10 +769,9 @@ public static class CombatChecks
     [Check("combat.b7-dev05-ambient-cadence")]
     public static void AmbientGoldUsesShippedSpendableCadence()
     {
-        // Batch 161 (retail footage over the Constants.var comment — the Xerath champion spotlight, October 2011):
-        // the HUD gold rises one gold at a time about once a second, never in 6-7 gold jumps, so ambient income is
-        // continuous at the shipped rate ai_AmbientGoldAmount / ai_AmbientGoldInterval (6.5 / 5 s = 1.3 g/s) from
-        // ai_AmbientGoldDelay, including while dead (Map1's ai_DisableAmbientGoldWhileDead is 0).
+        // Riot's 1.0.0.150 server (replay ef6436cb): 0.65 gold every 0.5 s, the first at 90 s: the shipped rate ai_AmbientGoldAmount /
+        // ai_AmbientGoldInterval (6.5 / 5 s = 1.3 g/s) from ai_AmbientGoldDelay, including while dead (Map1's
+        // ai_DisableAmbientGoldWhileDead is 0).
         foreach (var alive in new[] { true, false })
         foreach (var coarse in new[] { true, false })
         {
@@ -792,12 +787,12 @@ public static class CombatChecks
                 for (var second = 90; second <= 95; second++)
                 {
                     combat.CombatTick(1, regenerate: false);
-                    TestAssert.Near(475.0 + 1.3 * (second - 90), hero.Gold, 1e-8, $"spendable gold at {second}");
+                    TestAssert.Near(475.65 + 1.3 * (second - 90), hero.Gold, 1e-8, $"spendable gold at {second}");
                     combat.CombatTick(0, regenerate: false);
-                    TestAssert.Near(475.0 + 1.3 * (second - 90), hero.Gold, 1e-8, "no income at a zero-length step");
+                    TestAssert.Near(475.65 + 1.3 * (second - 90), hero.Gold, 1e-8, "no income at a zero-length step");
                 }
             }
-            TestAssert.Near(481.5, hero.Gold, 1e-8, "five seconds of continuous income including while dead");
+            TestAssert.Near(482.15, hero.Gold, 1e-8, "the payment at 90 s and ten more by 95 s, including while dead");
             TestAssert.Equal(alive, hero.Alive);
         }
     }
@@ -1427,13 +1422,23 @@ public static class CombatChecks
             var openSpellBlock = turret.SpellBlock - TurretRules.BackdoorResistance;
             var near = new Position2(turret.Position.X + 500, turret.Position.Z);
             var far = new Position2(turret.Position.X + 1050, turret.Position.Z);
+            // 1.0.0.150: the search (TickRate 1.0) and the end of the bonus fall on the turret's own passes, 8 steps apart, whose phase the turret's
+            // net id picks (SpellSystem.StepSelfUpdate). So a search comes at most a second and a pass after the last one.
+            const double step = 1.0 / 30.0;
+            var search = 1.0 + HolderPass150.Lag + step + 1e-6;
             void Advance(double seconds)
             {
-                for (var elapsed = 0.0; elapsed < seconds - 1e-9; elapsed += 0.1)
+                for (var elapsed = 0.0; elapsed < seconds - 1e-9; elapsed += step)
                 {
-                    runtime.Spells.Tick(0.1);
-                    runtime.Buffs.TickBuffs(turret, 0.1);
+                    runtime.Spells.Tick(step);
+                    runtime.Buffs.TickBuffs(turret, step);
                 }
+            }
+            double Until(double armor, double limit)
+            {
+                var elapsed = 0.0;
+                for (; elapsed < limit && Math.Abs(turret.Armor - armor) > 1e-9; elapsed += step) Advance(step);
+                return elapsed;
             }
             Advance(1.0);
             TestAssert.Equal(rest, turret.Armor, "nothing of the map's own units is in the search");
@@ -1463,7 +1468,7 @@ public static class CombatChecks
             TestAssert.Equal(rest, turret.Armor, "a lane minion outside the 1000 search range does not qualify");
             minion.Position = near;
             minion.Visible = false;
-            Advance(1.0);
+            Advance(search);
             TestAssert.Equal(open, turret.Armor,
                 "an unseen enemy lane minion qualifies: the search carries no visibility filter");
             TestAssert.Equal(openSpellBlock, turret.SpellBlock);
@@ -1471,18 +1476,16 @@ public static class CombatChecks
             Advance(3.0);
             TestAssert.Equal(open, turret.Armor, "renewal keeps one TurretBackdoorBonus");
             minion.Position = far;
-            Advance(7.5);
-            TestAssert.Equal(open, turret.Armor, "the buff lasts eight seconds from the search that saw it");
-            Advance(1.0);
-            TestAssert.Equal(rest, turret.Armor,
-                "OnBuffDeactivate puts the 150 back eight seconds after that search");
+            // Eight seconds from the last search that saw the minion, which was at most one search before it left, to the pass that ends the bonus.
+            var closed = Until(rest, 12.0);
+            TestAssert.True(closed >= 8.0 - search && closed <= 8.0 + HolderPass150.Lag + step + 1e-6,
+                $"OnBuffDeactivate puts the 150 back eight seconds after the last search that saw it ({closed:0.###} s after it left)");
             minion.Position = near; // returns between searches
-            Advance(0.3);
-            TestAssert.Equal(rest, turret.Armor, "a minion arriving between searches waits for the next whole second");
-            Advance(0.5);
-            TestAssert.Equal(open, turret.Armor, "the next TickRate 1.0 search picks it up");
+            var opened = Until(open, 12.0);
+            TestAssert.True(opened <= search, $"the next TickRate 1.0 search picks it up ({opened:0.###} s)");
+            // That search just ran, so the bonus ends at most one pass past eight seconds from here.
             minion.Alive = false;
-            Advance(8.5);
+            Advance(8.0 + HolderPass150.Lag + 2 * step);
             TestAssert.Equal(rest, turret.Armor, "minion death ends renewal");
         }
     }
@@ -2995,9 +2998,7 @@ public static class CombatChecks
     [Check("combat.passive-gold-schedule")]
     public static void PassiveGoldUsesMap1DelayAndRate()
     {
-        // Batch 161 (retail footage — the Xerath champion spotlight, October 2011 — over the Constants.var tick
-        // comment): ambient income is continuous at ai_AmbientGoldAmount / ai_AmbientGoldInterval (6.5 / 5 s =
-        // 1.3 g/s) from ai_AmbientGoldDelay, so the HUD rises one gold at a time rather than 6-7 every five seconds.
+        // Riot's 1.0.0.150 server (replay ef6436cb): 0.65 gold every 0.5 s from ai_AmbientGoldDelay itself (6.5 / 5 s = 1.3 g/s).
         // DEV-05, 27 Sept 2026 base-game sweep: the coarse step must earn exactly what the fine steps do.
         foreach (var team in new[] { Team.Order, Team.Chaos })
         foreach (var alive in new[] { true, false })
@@ -3012,11 +3013,11 @@ public static class CombatChecks
                 combat.CombatTick(110.0, regenerate: false);
             else
             {
-                // Seconds of income accrued so far: a step ending exactly on the gate earns nothing.
+                // Seconds of income paid so far: a step ending exactly on the gate pays the first half second.
                 foreach (var (dt, seconds) in new[]
                 {
-                    (89.999, 0.0), (0.001, 0.0), (0.0, 0.0),
-                    (4.999, 4.999), (0.001, 5.0), (15.0, 20.0),
+                    (89.999, 0.0), (0.001, 0.5), (0.0, 0.5),
+                    (4.999, 5.0), (0.001, 5.5), (15.0, 20.5),
                 })
                 {
                     combat.CombatTick(dt, regenerate: false);
@@ -3024,7 +3025,7 @@ public static class CombatChecks
                         $"{team} alive={alive} ambient gold at {combat.CurrentTime}");
                 }
             }
-            TestAssert.Near(501.0, hero.Gold, 1e-8, "twenty seconds of continuous income through 110 seconds");
+            TestAssert.Near(501.65, hero.Gold, 1e-8, "the payment at 90 s and forty more through 110 seconds");
             TestAssert.Equal(alive, hero.Alive, "income does not change life state");
         }
     }
@@ -3065,19 +3066,18 @@ public static class CombatChecks
         combat.CombatTick(79.999, regenerate: false);
         TestAssert.Near(475.0, hero.Gold, 1e-8, "no item or ambient income before 90 seconds");
         combat.CombatTick(0.001, regenerate: false);
-        // Batch 161 (retail footage — the Xerath champion spotlight, October 2011): ambient income is continuous
-        // at 1.3 g/s from the gate, so the boundary itself grants nothing and only the seconds after it accrue,
-        // independent of item ownership.
-        TestAssert.Near(475.0, hero.Gold, 1e-8, "the gate instant grants nothing; income accrues after it");
+        // Riot 1.0.0.150 replay ef6436cb: income is paid every half second of match time and the first payment
+        // lands on the gate itself, item income in the same payment.
+        TestAssert.Near(475.0 + (1.3 + 1.0) * 0.5, hero.Gold, 1e-8, "the gate instant pays the first half second");
         combat.CombatTick(4.0, regenerate: false);
-        TestAssert.Near(475.0 + (1.3 + 1.0) * 4.0, hero.Gold, 1e-8,
+        TestAssert.Near(475.0 + (1.3 + 1.0) * 4.5, hero.Gold, 1e-8,
             "item income and ambient income accrue independently");
         // What ends the income is the window's own expiry: Items/3096.luaobj's add is Duration 10 and only its
         // 9-second UpdateSelfBuffActions renewal keeps it up, so a sale stops the renewal and the window pays on
         // for the rest of its ten seconds. This service has no buff clock, so the expiry is the removal here.
         SetWindows(false);
         combat.CombatTick(1.0, regenerate: false);
-        TestAssert.Near(475.0 + (1.3 + 1.0) * 4.0 + 1.3, hero.Gold, 1e-8,
+        TestAssert.Near(475.0 + (1.3 + 1.0) * 4.5 + 1.3, hero.Gold, 1e-8,
             "ambient income continues at the shipped rate after the window closes");
     }
 

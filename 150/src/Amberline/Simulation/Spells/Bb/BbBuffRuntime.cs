@@ -126,6 +126,26 @@ internal sealed class BbBuffRuntime
     // periodic re-add that follows the server's expiry by one step still finds the copy it renews (BuffLifecycle.TickBuffs).
     internal const double WireGraceStep = 1.0 / 30.0;
 
+    // Buffs Riot's 1.0.0.150/151 servers renewed with the other packet than the add type of our script gives (150/151 replays, 22 December 2026: 190
+    // renewed buffs, each with one packet only). Count packet: the 132 script, or the one written here, says BUFF_REPLACE_EXISTING. Replace packet:
+    // it says BUFF_RENEW_EXISTING or BUFF_STACKS_AND_RENEWS.
+    private static readonly HashSet<string> CountRenewals150 = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ShenVorpalStarHeal", "ToxicShotParticle", "WillRevive", "AhriTumble", "Stun", "Slow", "Recall", "AkaliSBStealth", "CrestoftheAncientGolem",
+        "EliseSpiderEIndicator", "EliseSpiderlingFadeOut", "EvelynnRShield", "LuluQSlow", "NautilusGrandLineTarget", "RengarQBuffBonus", "SyndraEBump",
+        "SyndraEMarker", "TT_SpeedShrine_Buff", "VarusPassiveBuffDisplay", "VarusPassiveBuffDisplayMinion", "ZyraGraspingPlant", "ZyraThorn",
+    };
+    private static readonly HashSet<string> ReplaceRenewals150 = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Backstab", "EliseHumanEHeal", "FioraDuelistHot", "FioraRiposteBuff", "ShadowWalkRevealedWarning",
+    };
+
+    /// <summary>The renewal packet of a script's add (<see cref="Core.Buffs.BuffPayload.RenewsByCount150"/>).</summary>
+    internal static bool RenewalByCount150(string name, BbBuffAddType addType) =>
+        CountRenewals150.Contains(name) ? true
+        : ReplaceRenewals150.Contains(name) ? false
+        : addType != BbBuffAddType.BUFF_REPLACE_EXISTING;
+
     /// <summary>
     /// Batch 388: the add types whose wire copy carries one step of margin, so the server's expiry of a copy that a re-add follows is held one
     /// step (BuffLifecycle.TickBuffs). BUFF_STACKS_AND_OVERLAPS joins them: a script that re-applies an overlapping buff every period (MissFortune's
@@ -143,6 +163,8 @@ internal sealed class BbBuffRuntime
     private readonly BbScriptSet _scripts;
     private readonly BbHookRouter _router;
     private readonly Dictionary<BuffState, BbBuffInstance> _instances = new(ReferenceEqualityComparer.Instance);
+    // 1.0.0.150: the script whose run added each buff (BbBuffInstance is host code). An overlapping re-add renews only its own script's buff.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<BbBuffInstance, string> _addedBy = new();
     // Reconstruction (batch 433): the OnBuffDeactivate hooks of buffs a missile-end dispatch removes wait for that dispatch to end (DeferDeactivations).
     private readonly List<(BbBuffInstance Instance, bool Expired)> _pendingDeactivations = new();
     private int _deferredDeactivations;
@@ -878,6 +900,25 @@ internal sealed class BbBuffRuntime
     /// </summary>
     internal uint WirePackageOverride150 { get; set; }
 
+    /// <summary>
+    /// 1.0.0.150: a renewing, replacing or stacking add meets a buff of its name that ran out and still waits for its holder's pass, and renews it. The
+    /// units take their pass in the order of their net ids, so whether an aura finds the lapsed buff is a matter of that order. Riot's 150 to 152
+    /// replays, Sona's three auras (0.25 s, every 0.26 s) on allies: holder before her, 25 024 remove-and-add pairs and 78 renewals; holder
+    /// after her, 0 pairs and 31 582 renewals. HecarimDefileLifeLeech alike: 378 and 0, 0 and 625. A buff its own holder renews on its pass
+    /// is kept (RenektonRageReady, 8 900 renewals and 4 pairs), as is one on a unit whose pass falls at another time (a minion's). Ours ended the
+    /// lapsed buff before every such add, so RenektonRageReady left and came back every other pass.
+    /// An ammo buff (BUFF_AmmoStack) is renewed under every add type: its timer's end recharges it on the pass and never ends it
+    /// (BuffLifecycle.ContinueAmmo). The packet met there in the 150/151 replays: 1 076 count packets (0x1C) and 38 removes over seven buffs,
+    /// MissileBarrage 159 and 0, AkaliShadowDance 140 and 5. Ours took Missile Barrage's icon off and put it back at each new rocket.
+    /// A stacking add that renews (BUFF_STACKS_AND_RENEWS) meets it too and raises its count, as on a live buff: DariusHemo 1 to 2 (15 of 17),
+    /// GatlingDebuff (16 of 17), EzrealRisingSpellForce (19 of 19, 4 to 5 among them), JaxRelentlessAssaultAS (17 of 17), MissFortunePassiveStack
+    /// (5 of 5). Ours dropped the stacks and started again at one.
+    /// </summary>
+    internal static bool MeetsLapsed(BbBuffRequest request) =>
+        ServerBuffType(request.ScriptBuffType) == BuffType.AmmoStack ||
+        (BbBuffAddType)request.AddType is BbBuffAddType.BUFF_RENEW_EXISTING or BbBuffAddType.BUFF_REPLACE_EXISTING or
+            BbBuffAddType.BUFF_STACKS_AND_RENEWS;
+
     public BuffState? Add(BbBuffRequest request, ICollection<BuffState>? landed = null)
     {
         // BBBreakSpellShields: the marker add pops every shield the unit holds, those of other champions' scripts and Banshee's Veil
@@ -904,8 +945,9 @@ internal sealed class BbBuffRuntime
         }
         var services = _host.Spells.Buffs;
         // 1.0.0.150 (Riot 150 replays): a buff of this name that ran out and waits for its holder's pass ends before this add, so the add
-        // is a new one (remove 0x79 then add 0xB4 in the same frame), never a renewal of the lapsed buff (BuffLifecycle.EndLapsed).
-        services.EndLapsed(request.Target, request.Name);
+        // is a new one (remove 0x79 then add 0xB4 in the same frame), but for the adds that renew it (MeetsLapsed).
+        var meetsLapsed = MeetsLapsed(request);
+        if (!meetsLapsed) services.EndLapsed(request.Target, request.Name);
         // The buff's own script: the closure's, else the shipped Spells/<name>.luaobj. The summoner spells name buffs
         // that are not members of their closure (GrievousWound, FortifyBuff, Teleport_Target ...), and their hooks have
         // to run the same way a champion's closure buffs' do.
@@ -1010,6 +1052,16 @@ internal sealed class BbBuffRuntime
         // Pantheon's counter (StacksExclusive false) stacks either way.
         var periodicReapply = addType == BbBuffAddType.BUFF_STACKS_AND_OVERLAPS && request.StacksExclusive && _host.HasFrame &&
                               _host.Frame.Hook is "BuffOnUpdateActions" or "ChannelingUpdateStats";
+        // 1.0.0.150 (150/151 replays, 22 December 2026): the same holds when a hit or a missile re-applies it. The slow of Heimerdinger's frost turret
+        // (65 re-adds before the end), olafSlow (108) and Cripple (41), all MaxStack 100, kept their count each time and renewed the timer; not one
+        // rose. Two instances of one caster stand side by side only when two scripts add the name (Randuin's active over its passive: 201 rises).
+        // A BUFF_Internal buff never reaches the client, so nothing of Riot's shows its case: it keeps an instance per application (Mordekaiser's
+        // damage buffs deal it in OnBuffActivate, Draven's DravenSpinningReturnCatch is one axe in flight each).
+        if (!periodicReapply && overlapping && type != BuffType.Internal && request.StacksExclusive && _host.HasFrame &&
+            request.Target.Buffs.FirstOrDefault(buff => buff.CasterNetId == request.Caster.NetId &&
+                string.Equals(buff.Name, request.Name, StringComparison.Ordinal)) is { } own &&
+            _instances.TryGetValue(own, out var ownInstance) && _addedBy.TryGetValue(ownInstance, out var ownScript) && ownScript == _host.Frame.ScriptName)
+            periodicReapply = true;
         var perCaster = addType is BbBuffAddType.BUFF_STACKS_AND_RENEWS or BbBuffAddType.BUFF_STACKS_AND_CONTINUE || periodicReapply;
         // An overlapping add never throws and declines itself on a full table (AddOverlappingBuff), so only the other add types preflight.
         // The adds that go through BuffLifecycle.AddBuff (a replacing add, a renewing add of a buff that is not there yet) also reserve the
@@ -1065,10 +1117,12 @@ internal sealed class BbBuffRuntime
         // (the buff instance's torch restart), and the aura items re-add their aura every second. The claim rides the add so the
         // held-buff rewrite can pick the silent renewal for it.
         if (script is not null) payload.ClientActivationFx = ClientTorch(script);
+        payload.RenewsByCount150 = RenewalByCount150(request.Name, addType);
         // The copy of a buff the polls re-add every period must outlive the interval to the next re-add.
         // Riot's 150 server names, on every buff add, the package of the script run that made it (ProtocolSpellEffectSink.BuffPackageOf).
         if (WirePackageOverride150 != 0) payload.WirePackage150 = WirePackageOverride150;
-        else if (_host.HasFrame) payload.WirePackage150 = BbNativeHandlers.EffectPackage150(_host.Frame, _host.Spells.World, _host.Spells.Data.Paths);
+        else if (_host.HasFrame) payload.WirePackage150 = BbNativeHandlers.BuffPackage150(request.Name, _host.Frame, _host.Spells.World, _host.Spells.Data.Paths);
+        payload.WireMeetsLapsed = meetsLapsed;
         if (fromPoll) payload.WireDurationMargin = PollWireMargin;
         if (ReplicatesWithGraceMargin(addType))
             payload.WireDurationMargin = Math.Max(payload.WireDurationMargin, WireGraceStep);
@@ -1239,6 +1293,7 @@ internal sealed class BbBuffRuntime
             if (!known)
             {
                 instance = new BbBuffInstance { Script = script, Name = request.Name, Owner = request.Target, State = state };
+                if (_host.HasFrame) _addedBy.AddOrUpdate(instance, _host.Frame.ScriptName);
                 _instances[state] = instance;
                 if (_host.HasFrame) BbNativeHandlers.NoteBuffPackage150(instance, _host.Frame, _host.Spells.World, _host.Spells.Data.Paths);
                 NoteHandOverAdd(instance);
@@ -1546,7 +1601,10 @@ internal sealed class BbBuffRuntime
             ApplyForeign(instance, taken.Foreign);
         }
         // 1.0.0.150: the lower count goes out on the holder's next pass (ProtocolSpellEffectSink.BeginStackDrop), the server's count now.
-        var holdsCount = _host.Spells.Buffs.ExpiresOnHolderPass && double.IsFinite(_host.Spells.SelfUpdateNextAt(target));
+        // A drop made on that pass itself is not held for the one after: Shen's Ki Strike countdown (ShenWayOfTheNinjaCooldown, 150 replay) reads 8 at
+        // 1.02 to 1.17 s and 1 at 8.19 s, the seconds left on the pass that sent it.
+        var onHisPass = _host.HasFrame && _host.Frame.Hook == "BuffOnUpdateActions" && _host.Spells.SelfUpdateDue(target);
+        var holdsCount = !onHisPass && _host.Spells.Buffs.ExpiresOnHolderPass && double.IsFinite(_host.Spells.SelfUpdateNextAt(target));
         if (holdsCount) _host.Spells.Effects.BeginStackDrop(target, buff);
         bool dropped;
         try { dropped = _host.Spells.Buffs.DropScriptStack(target, buff, sample?.Payload ?? new BuffPayload(), count); }
@@ -2067,6 +2125,8 @@ internal sealed class BbBuffRuntime
             // SetImmovable (1.0.0.132: the Baron and the Crystal Scar guardians, CharOnActivate): bit 3 of the status word; the client's GetCanMove is
             // CanMove and not Immovable, so the unit cannot move while it holds it (CharacterState.Of).
             case BbSetStatus.SetImmovable: if (value) payload.Immovable = true; break;
+            // NearSight.luaobj's own status: the sight rules read the buff's type (BuffType.NearSight).
+            case BbSetStatus.SetNearSight: break;
             default: throw BbSpellHost.Unbound($"{status} (no BuffPayload flag)", "M3");
         }
     }
@@ -2115,7 +2175,9 @@ internal sealed class BbBuffRuntime
                 (instance.TickRate < ActionsUpdateInterval - 1e-9 || Amberline.Data.GameDataPaths.AuthoredSpell(buff.Name));
             // 1.0.0.150 (Riot replays, Urgot's R: UrgotSwapMissile, 1 s, sends nothing on the pass after its end): on the pass that ends a buff
             // (BuffLifecycle.ExpiryPassDue) the buff is gone before its update; a buff whose first update is still pending keeps that one run.
-            var lapsing = _host.Spells.Buffs.ExpiresOnHolderPass && _host.Spells.SelfUpdateDue(unit) && buff.ExpiresAt - dt <= 1e-9 &&
+            // A pass that falls exactly on the end still updates: our pass is 8 steps of 1/30 s (0.267 s) where Riot's is 0.26 s, so 15 passes
+            // meet the end of a 4 s buff here and stay 0.1 s short of it there (Malefic Visions: 8 ticks in every full curse of the replays).
+            var lapsing = _host.Spells.Buffs.ExpiresOnHolderPass && _host.Spells.SelfUpdateDue(unit) && buff.ExpiresAt - dt < -1e-9 &&
                           !instance.ActionsFirstLinePending;
             if (lapsing) due = false;
             else if (stepClock)

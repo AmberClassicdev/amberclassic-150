@@ -128,7 +128,26 @@ public static class XinZhaoChecks150
         var damage = GameData.Default.Spell("XenZhaoSweep", 5).EffectNumber(1, 1);
         TestAssert.True(health - match.Foe.Health >= damage - 1.0, $"at least {damage} magic ({health - match.Foe.Health})");
         while (match.Now < slowed + 3.0 && Buff(match.Foe, "Slow") is not null) match.Advance(0.05);
-        TestAssert.Near(2.0, match.Now - slowed, 0.15, "the slow lasts 2 seconds");
+        TestAssert.True(match.Now - slowed is > 1.9 and < 2.35, $"the slow lasts 2 seconds and ends on the holder's next pass ({match.Now - slowed:0.00})");
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed");
+    }
+
+    [Check("authored150.xin-zhao-audacious-charge-leaves-no-mark-on-the-unit-it-kills")]
+    public static void AudaciousChargeKills()
+    {
+        // Riot's servers added the challenge and the slow before the damage (422 charges in the 1.0.0.151/152 replays): both end with the death.
+        using var match = Arena();
+        match.Learn(1);
+        match.Refill();
+        match.Advance(0.5);
+        var minion = LaneMinion(match, new Position2(7400, 7000));
+        minion.Health = 1.0;
+        TestAssert.True(match.Cast(2, minion), "E casts");
+        for (var step = 0; step < 40 && minion.Alive; step++) match.Advance(0.05);
+        TestAssert.False(minion.Alive, "the charge kills it");
+        match.Advance(0.1);
+        TestAssert.True(Buff(minion, "XenZhaoIntimidate") is null, "no challenge stays on the corpse");
+        TestAssert.True(Buff(minion, "Slow") is null, "nor the slow");
         TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed");
     }
 

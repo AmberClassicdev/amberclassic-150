@@ -108,7 +108,8 @@ public static class JayceChecks
         match.Foe.Position = new Position2(7500, 7000);
         TestAssert.True(match.Cast(0, match.Foe), "To the Skies casts");
         match.Advance(1.5);
-        TestAssert.True(match.Hero.Position.X > 7350, $"Jayce lands by the target ({match.Hero.Position.X})");
+        // Riot's 1.0.0.150/151 replays: he stops 50 before the two bodies touch.
+        TestAssert.Near(7500.0 - 50.0 - match.Hero.CombatRadius - match.Foe.CombatRadius, match.Hero.Position.X, 4.0, "Jayce lands by the target");
         TestAssert.Near(Effect("JayceToTheSkies", 1, 1), HitsOn(match, "Foe").Single().Dealt, 0.05, "Effect1 physical damage, no bonus AD");
         TestAssert.True(Buff(match.Foe, "JayceSlow") is not null, "the target is slowed");
     }
@@ -168,7 +169,8 @@ public static class JayceChecks
         var basics = HitsOn(match, "Foe").Where(hit => hit.Kind == "Basic").ToList();
         TestAssert.True(basics.Count >= 3, $"three shots land ({basics.Count})");
         var scale = Effect("JayceHyperCharge", 4, 1) / 100.0;
-        TestAssert.Near(match.Hero.AttackDamage * scale, basics[0].Raw, 1.0, "a charged shot deals Effect4 percent of attack damage");
+        foreach (var basic in basics.Take(3))
+            TestAssert.Near(match.Hero.AttackDamage * scale, basic.Raw, 1.0, "each charged shot deals Effect4 percent of attack damage, the one that ends the buff too");
         TestAssert.True(Buff(match.Hero, "JayceHyperCharge") is null, "the buff ends after Effect1 shots");
         TestAssert.True(match.Hero.ScriptAttackOverride is null, $"and the override with it ({match.Hero.ScriptAttackOverride?.SpellName})");
     }
@@ -189,6 +191,28 @@ public static class JayceChecks
         var boosted = Effect("JayceShockBlast", 2, 1) * (1.0 + Effect("JayceAccelerationGate", 4, 1) / 100.0);
         TestAssert.Equal(1, hits.Count, $"one explosion, 1350 out, past the orb's own 1050 ({string.Join(", ", hits)})");
         TestAssert.Near(boosted, hits[0].Raw, 0.05, "Effect2 raised by the gate's Effect4 percent");
+    }
+
+    [Check("authored150.jayce-shock-blast-hits-once-just-before-and-just-past-the-gate")]
+    public static void OrbNextToTheGate()
+    {
+        var plain = Effect("JayceShockBlast", 2, 1);
+        var boosted = plain * (1.0 + Effect("JayceAccelerationGate", 4, 1) / 100.0);
+        // The orb flies 48 units a step: several gates, so that the crossing falls at different points of a step.
+        foreach (var gate in new[] { 7380.0, 7393.0, 7406.0, 7419.0 })
+        foreach (var from in new[] { -40.0, -25.0, -12.0, -6.0, 6.0, 12.0, 25.0, 40.0 })
+        {
+            using var match = Arena();
+            ToCannon(match);
+            TestAssert.True(match.Cast(2, at: new Position2(gate, 7000)), "the gate goes up ahead of him");
+            match.Advance(0.5);
+            match.Foe.Position = new Position2(gate + from, 7000);
+            TestAssert.True(match.Cast(0, at: new Position2(8500, 7000)), "Shock Blast through the gate");
+            match.Advance(2.0);
+            var hits = HitsOn(match, "Foe");
+            TestAssert.Equal(1, hits.Count, $"one hit on an enemy {from} from the gate at {gate}");
+            TestAssert.Near(from < 0.0 ? plain : boosted, hits[0].Raw, 0.05, $"the damage of the orb that meets an enemy {from} from the gate at {gate}");
+        }
     }
 
     [Check("authored150.jayce-shock-blast-beside-the-gate-is-not-boosted")]

@@ -136,6 +136,8 @@ public sealed class MatchRuntime : IDisposable
         Pets = graph.Pets;
         Minions = graph.Minions;
         Waves = graph.Waves;
+        Jungle = graph.Jungle;
+        Treeline = graph.Treeline;
         _simulationSpeed = graph.SimulationSpeed;
         MovementTrace = graph.MovementTrace;
         _fidelityTrace = graph.FidelityTrace;
@@ -233,6 +235,8 @@ public sealed class MatchRuntime : IDisposable
     /// <summary>Production-only minion AI and wave scheduler; null for injected legacy graphs.</summary>
     public MinionAiSystem? Minions { get; }
     public WaveScheduler? Waves { get; }
+    public Amberline.Simulation.Neutral.JungleScheduler? Jungle { get; }
+    public Amberline.Simulation.Maps.TwistedTreelineScript? Treeline { get; }
     internal CollisionDiagnosticSink? MovementTrace { get; }
 
     public void Dispose()
@@ -640,6 +644,7 @@ internal sealed class BuffLifecycleAdapter : ISpellBuffService
         // BuffOnUpdateStats (TT_SpeedShrine_Buff, whose bonus fades) had its every renewal sent as 0x32, whose torch restart re-lights
         // tt_speedshrine_buf.troy at each of the shrine's half-second re-adds (no speed-boost effect seen in game, 0.1.15, 19 December 2026).
         perStackPayload.ClientActivationFx = buff.Payload.ClientActivationFx;
+        perStackPayload.RenewsByCount150 = buff.Payload.RenewsByCount150;
         perStackPayload.ScriptOwnsActivationFx = buff.Payload.ScriptOwnsActivationFx;
         return _lifecycle.ReplaceScriptPayload(unit, buff, perStackPayload);
     }

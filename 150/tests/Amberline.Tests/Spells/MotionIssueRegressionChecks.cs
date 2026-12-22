@@ -111,7 +111,9 @@ public static partial class ChampionLiveRegressionChecks
                 "ordinary Lee body diverts the ally's route");
             if (q)
             {
-                match.Cast(0, 0, enemy); SpellStep(match, .25); SpellStep(match, .5);
+                match.Cast(0, 0, enemy);
+                // The match's own steps: the windup counts from the cast packet, one 1/30 s step after the press, and a 0.5 s step held both the launch and the hit.
+                for (var step = 0; step < 23; step++) SpellStep(match, 1.0 / 30.0);
                 match.Cast(0, 0, enemy);
             }
             else match.Cast(0, 1, ally);
@@ -218,8 +220,8 @@ public static partial class ChampionLiveRegressionChecks
             "a move away from the landing ally remains routable");
     }
 
-    [Check("spells-live-ezreal-qw-stop-animation-on-move")]
-    public static void EzrealMoveStopsQAndWAnimation()
+    [Check("spells-live-ezreal-qw-sends-no-stop-animation-on-move")]
+    public static void EzrealMoveSendsNoStopForQAndW()
     {
         foreach (var slot in new[] { 0, 1 })
         foreach (var afterLaunch in new[] { false, true })
@@ -232,7 +234,7 @@ public static partial class ChampionLiveRegressionChecks
             TestAssert.True(EzrealFlights.WindingUp(runtime.Spells, ezreal, slot), "Q/W keeps its server cast timer (the child's line)");
             // The hand-written Ezreal advertised an action mask of 0 in the cast-start stats (playtest #7, 25 Sept 2026); the script engine leaves
             // the mask alone like every script champion's cast, and the windup gate (SpellWindup) holds the orders instead.
-            if (afterLaunch) runtime.Tick(.26);
+            if (afterLaunch) runtime.Tick(.3); // 0.25 s from the cast packet, one 1/30 s step after the press
             match.Clear();
             var destination = ezreal.Position + new Position2(200.0, 0.0);
             if (order == 2) match.Move(0, destination);
@@ -252,12 +254,13 @@ public static partial class ChampionLiveRegressionChecks
                     "an order during the windup sends no stationary Ezreal waypoint");
                 TestAssert.True(EzrealFlights.WindingUp(runtime.Spells, ezreal, slot),
                     "the held order does not cancel the server launch");
-                runtime.Tick(.26);
+                runtime.Tick(.3);
             }
             else
             {
-                TestAssert.True(match.Captures[0].Packets.Any(packet => Opcode(packet) == 0x2B),
-                    "a movement order after launch emits native stop-animation for the Q/W clip");
+                // 1.0.0.150: Riot's servers sent no stop after 2362 Mystic Shot and 566 Essence Flux missiles (SpellSystem.StopCastGesture).
+                TestAssert.False(match.Captures[0].Packets.Any(packet => Opcode(packet) == 0x2B),
+                    "a movement order after launch sends no stop for the Q/W clip");
                 if (order != 3)
                     TestAssert.True(match.Captures[0].Packets.Any(packet => Opcode(packet) == 0xC2),
                         "the same movement order emits the authoritative stop waypoint");

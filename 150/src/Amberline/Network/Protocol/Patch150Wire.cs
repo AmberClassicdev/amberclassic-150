@@ -208,7 +208,7 @@ public static class Patch150Wire
             0x22 => SetAutocast(p),
             // ChangeCharacterData (132 0xA0, 150 0x94): Riot's 150 server ends the packet at the character name's NUL (Udyr's stances 20 to
             // 22 bytes, EliseSpider 22, ZedShadow 20: 1 763 of 1 763 in the 1.0.0.151 replays); the server's 132 form pads the name to 64.
-            0xA0 when p.Length > 11 && p[10..].IndexOf((byte)0) is >= 0 and var nameEnd => Cut(p, 11 + nameEnd),
+            0xA0 when p.Length > 11 && p[10..].IndexOf((byte)0) is >= 0 and var nameEnd => CharacterData(p, nameEnd),
             0x49 => Cut(p, 6),
             0x54 => Pad(p, 22),
             0x57 => ItemAnswer(p),
@@ -431,6 +431,21 @@ public static class Patch150Wire
         var output = new byte[Math.Max(length, p.Length)];
         p.CopyTo(output);
         return output;
+    }
+
+    /// <summary>
+    /// ChangeCharacterData. The byte at 9 is useSpells in 132 and a set of flags in 150 (0x814c7c reads bit 0 and bit 1 apart). Bit 1 goes to the unit's
+    /// skin change with the model's name (0x923c60, 0x923ab0); no 150 file names it. Riot's server sets it for the models of Lulu's Whimsy (80 of 80)
+    /// and of Pulsefire Ezreal's upgrades (25 of 25), and for none of Udyr, Orianna, Rammus, Shyvana, Swain, Kog'Maw, Anivia, Cassiopeia (0),
+    /// Nidalee, Elise and Heimerdinger's turrets (1). Cupcake Lulu has no replay: her model is read as the other two of the same spell.
+    /// </summary>
+    private static byte[] CharacterData(ReadOnlySpan<byte> p, int nameEnd)
+    {
+        var packet = Cut(p, 11 + nameEnd);
+        if (System.Text.Encoding.ASCII.GetString(p.Slice(10, nameEnd)).ToLowerInvariant() is "lulusquill" or "lulukitty" or "lulucupcake" or
+            "ezreal_cyber_1" or "ezreal_cyber_2" or "ezreal_cyber_3")
+            packet[9] |= 2;
+        return packet;
     }
 
     private static byte[] Cut(ReadOnlySpan<byte> p, int length) => p[..Math.Min(length, p.Length)].ToArray();
@@ -789,7 +804,7 @@ public static class Patch150Wire
     private static byte[] SetAutocast(ReadOnlySpan<byte> p)
     {
         var output = Pad(p, 7);
-        output[6] = output[5];
+        if (p.Length < 7) output[6] = output[5];
         return output;
     }
 
@@ -817,14 +832,14 @@ public static class Patch150Wire
         return output;
     }
 
-    // The attack slot byte at 14 (0 the base attack, else 0x40 + slot). 132: 0x41-0x43 the extra attacks, 0x44 the crit, 0x45 the
+    // The attack slot byte at 14 (0 the base attack, else 0x40 + slot; Riot's 150 server wrote the base attack 0x40, 60 374 times against 32). 132: 0x41-0x43 the extra attacks, 0x44 the crit, 0x45 the
     // miss (the server's dodge is 0x46). 150 (BasicAttackSlotToIniString 0x8dd950, the spell names 0x8dcc70): 0x41-0x43 ExtraAttack1-3,
     // 0x44 CritAttack, 0x45-0x47 ExtraCritAttack1-3, no miss or dodge slot. The miss and dodge play the base attack; the server's slots
     // 7-9 (0x47-0x49 in the 132 layout, past every 132 slot) are the 150 extra crits.
     private static byte[] AttackSlot(ReadOnlySpan<byte> p)
     {
         var output = p.ToArray();
-        output[14] = p[14] switch { 0x45 or 0x46 => 0, >= 0x47 and <= 0x49 => (byte)(p[14] - 2), var slot => slot };
+        output[14] = p[14] switch { 0x00 or 0x45 or 0x46 => 0x40, >= 0x47 and <= 0x49 => (byte)(p[14] - 2), var slot => slot };
         return output;
     }
 
@@ -1223,6 +1238,25 @@ public sealed class Patch150Units
         _skins[netId] = skin;
         // The first skin number seen for a character stays: any of its packages lists the Base particles.
         _characterSkins.TryAdd(character, skin);
+        _givenSkins[(character.ToLowerInvariant(), skin)] = Patch150Wire.CharacterPackageHash(character, skin);
+    }
+
+    // Every character and skin the client was given, with its package key.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Character, int Skin), uint> _givenSkins = new();
+
+    /// <summary>
+    /// Whether <paramref name="made"/>, the key of the script run that made an effect or a buff, is a package of <paramref name="character"/> the
+    /// client holds, in a skin whose package lists the file (<paramref name="folder"/>, -1 for Skins/Base). Riot's 1.0.0.150/151 server names the
+    /// caster's own skin: every effect of a skin 1 Kha'Zix (4 609 in 6 replays) under Khazix01, of a skin 3 Ahri under Ahri03. It decides between two
+    /// players of the same champion in different skins.
+    /// </summary>
+    private bool HoldsPackage(string character, int folder, uint made)
+    {
+        if (made == 0) return false;
+        var name = character.ToLowerInvariant();
+        foreach (var (given, key) in _givenSkins)
+            if (key == made && given.Character == name && (folder < 0 || folder == given.Skin)) return true;
+        return false;
     }
 
     /// <summary>
@@ -1246,6 +1280,11 @@ public sealed class Patch150Units
     /// </summary>
     public System.Func<uint, System.Collections.Generic.IReadOnlyList<string>?>? BuffOwners { get; set; }
 
+    // The common controls load with the client's shared scripts, before any champion's: Riot's 1.0.0.150/151 server keyed every add of them
+    // [Shared], whoever's script made it (Taunt 7 803, Stun 3 166, Silence 1 101, NearSight 249, Flee 49, and Stealth 581; none under a champion).
+    private static readonly System.Collections.Generic.HashSet<uint> SharedControls150 =
+        new[] { "Stun", "Silence", "Taunt", "Flee", "Fear", "NearSight", "Root", "Stealth" }.Select(name => SpellPackets.BuffNameHash(name)).ToHashSet();
+
     /// <summary>
     /// The package key BuffAdd2 carries for a buff (Patch150Wire.BuffAdd). For a buff of a character's Spells folder, that character's key
     /// with the skin number the client was given for it (skin 0 when it was never given that character, whose package it then does not
@@ -1256,8 +1295,12 @@ public sealed class Patch150Units
     /// </summary>
     internal uint BuffPackage(uint buffHash, uint holderNetId = 0, byte slot = 0)
     {
+        if (SharedControls150.Contains(buffHash)) return SharedPackage;
         if (BuffOwners?.Invoke(buffHash) is not { Count: > 0 } owners)
             return holderNetId != 0 && BuffPackageOfAdd is { } of && of(holderNetId, slot) is var added and not 0 ? added : SharedPackage;
+        var made = holderNetId != 0 && BuffPackageOfAdd is { } maker ? maker(holderNetId, slot) : 0;
+        foreach (var character in owners)
+            if (HoldsPackage(character, -1, made)) return made;
         foreach (var character in owners)
             if (_characterSkins.TryGetValue(character, out var given))
                 return Patch150Wire.CharacterPackageHash(character, given);
@@ -1280,6 +1323,9 @@ public sealed class Patch150Units
     {
         if (FxOwners?.Invoke(effectHash) is not { Count: > 0 } owners)
             return assignedNetId != 0 && FxPackageOfEffect is { } of ? of(assignedNetId) : 0;
+        var made = assignedNetId != 0 && FxPackageOfEffect is { } maker ? maker(assignedNetId) : 0;
+        foreach (var (character, skin) in owners)
+            if (HoldsPackage(character, skin, made)) return made;
         foreach (var (character, skin) in owners)
             if (_characterSkins.TryGetValue(character, out var given) && (skin < 0 || skin == given))
                 return Patch150Wire.CharacterPackageHash(character, given);

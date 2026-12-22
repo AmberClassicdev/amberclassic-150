@@ -4,7 +4,8 @@
 -- globalhit_orange_tar on each unit the volley hits (where Riot's 4.14-4.16 servers put them, RiotZed kit.varus.traffic-416),
 -- VarusECircleGreen for his team and VarusECircleRed for the other while the ground lasts; the buffs Slow, Internal_50MS and
 -- GrievousWound on the enemies standing in it). The first pass deals the damage and detonates Blight (VarusWDetonate); every pass
--- (0.25 s) slows and cuts the healing of the enemies inside for 0.5 s.
+-- (0.25 s) slows and cuts the healing of the enemies inside for 1 s: Riot's 1.0.0.151 server added Slow for 1 s (205 of 205 on heroes and
+-- minions at a volley), GrievousWound for 1 s on heroes (81) and VarusGrieviousWoundsMinion for 1 s on everything else (146).
 BuffName = nil
 SpellOnMissileEndBuildingBlocks = {
   { Function = BBGetSlotSpellInfo, Params = { DestVar = "Level", SpellSlotValue = 2, SpellbookType = SPELLBOOK_CHAMPION, SlotType = SpellSlots,
@@ -19,15 +20,17 @@ OnBuffActivateBuildingBlocks = {
   { Function = BBRequireVar, Params = { RequiredVar = "Level", RequiredVarTable = "InstanceVars" } },
   { Function = BBSetVarInTable, Params = { DestVar = "Struck", DestVarTable = "InstanceVars", SrcValue = 0 } },
   { Function = BBGetTeamID, Params = { TargetVar = "Attacker", DestVar = "TeamID" } },
-  { Function = BBSpellEffectCreate, Params = { BindObjectVar = "Owner", EffectName = "VarusEAOE.troy", Flags = 0, EffectIDVar = "Fx",
-      TargetObjectVar = "Owner", SpecificUnitOnlyVar = "Nothing", SpecificTeamOnly = TEAM_UNKNOWN, UseSpecificUnit = false, FOWTeam = TEAM_UNKNOWN,
+  { Function = BBSpellEffectCreate, Params = { BindObjectVar = "Nothing", PosVar = "Owner", EffectName = "VarusEAOE.troy", Flags = 0, EffectIDVar = "Arrows",
+      EffectIDVarTable = "InstanceVars", TargetObjectVar = "Attacker", SpecificUnitOnlyVar = "Nothing", SpecificTeamOnly = TEAM_UNKNOWN, UseSpecificUnit = false, FOWTeam = TEAM_UNKNOWN,
         FOWTeamOverrideVar = "TeamID", FOWVisibilityRadius = 10, SendIfOnScreenOrDiscard = true, FollowsGroundTilt = false, FacesTarget = false } },
-  { Function = BBSpellEffectCreate, Params = { BindObjectVar = "Owner", EffectName = "VarusECircleGreen.troy", EffectNameForOtherTeam = "VarusECircleRed.troy",
+  { Function = BBSpellEffectCreate, Params = { BindObjectVar = "Nothing", PosVar = "Owner", EffectName = "VarusECircleGreen.troy", BoneName = "top", EffectNameForOtherTeam = "VarusECircleRed.troy",
       Flags = 0, EffectIDVar = "Circle", EffectIDVarTable = "InstanceVars", EffectID2Var = "Circle2", EffectID2VarTable = "InstanceVars",
-      TargetObjectVar = "Owner", SpecificUnitOnlyVar = "Nothing", SpecificTeamOnly = TEAM_UNKNOWN, UseSpecificUnit = false, FOWTeam = TEAM_UNKNOWN,
+      TargetObjectVar = "Attacker", SpecificUnitOnlyVar = "Nothing", SpecificTeamOnly = TEAM_UNKNOWN, UseSpecificUnit = false, FOWTeam = TEAM_UNKNOWN,
       FOWTeamOverrideVar = "TeamID", FOWVisibilityRadius = 10, SendIfOnScreenOrDiscard = false, FollowsGroundTilt = false, FacesTarget = false } },
 }
+-- Riot's server took the arrows and the circle away together, 4.1 s after the landing (306 volleys in the 1.0.0.151 and 152 replays).
 OnBuffDeactivateBuildingBlocks = {
+  { Function = BBSpellEffectRemove, Params = { EffectIDVar = "Arrows", EffectIDVarTable = "InstanceVars" } },
   { Function = BBSpellEffectRemove, Params = { EffectIDVar = "Circle", EffectIDVarTable = "InstanceVars" } },
   { Function = BBSpellEffectRemove, Params = { EffectIDVar = "Circle2", EffectIDVarTable = "InstanceVars" } },
 }
@@ -36,21 +39,31 @@ BuffOnUpdateActionsBuildingBlocks = {
       ExecuteImmediately = true }, SubBlocks = {
     { Function = BBSetVarInTable, Params = { DestVar = "Level", SrcVar = "Level", SrcVarTable = "InstanceVars" } },
     { Function = BBSetVarInTable, Params = { DestVar = "Varus", SrcVar = "Attacker" } },
-    { Function = BBGetSpellEffect, Params = { DestVar = "Reach", SpellName = "VarusE", DataField = "CastRadius" } },
+    -- 300, not the record's CastRadius (235, the aiming circle). Riot's 1.0.0.151 replays: 169 units hit, spread evenly up to 297 from the
+    -- landing, minions and champions alike; no patch note names this radius. The slow has the same reach: it
+    -- was on 30 of the 31 units hit beyond 240 at the landing.
+    { Function = BBSetVarInTable, Params = { DestVar = "Reach", SrcValue = 300 } },
     { Function = BBGetSpellEffect, Params = { DestVar = "Slow", SpellName = "VarusE", Effect = 2, LevelVar = "Level" } },
     { Function = BBMath, Params = { Src1Var = "Slow", Src1Value = 0, Src2Value = -0.01, DestVar = "MoveSpeedMod", DestVarTable = "NextBuffVars", MathOp = MO_MULTIPLY } },
     { Function = BBSetVarInTable, Params = { DestVar = "AttackSpeedMod", DestVarTable = "NextBuffVars", SrcValue = 0 } },
     { Function = BBForEachUnitInTargetArea, Params = { AttackerVar = "Varus", CenterVar = "Owner", Range = 0, RangeVar = "Reach",
         Flags = "AffectEnemies AffectNeutral AffectMinions AffectHeroes ", IteratorVar = "Unit", InclusiveBuffFilter = true }, SubBlocks = {
       { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Varus", BuffName = "Slow", BuffAddType = BUFF_REPLACE_EXISTING,
-        StacksExclusive = true, BuffType = BUFF_Slow, MaxStack = 1, NumberOfStacks = 1, Duration = 0.5, BuffVarsTable = "NextBuffVars", TickRate = 0,
+        StacksExclusive = true, BuffType = BUFF_Slow, MaxStack = 1, NumberOfStacks = 1, Duration = 1, BuffVarsTable = "NextBuffVars", TickRate = 0,
         CanMitigateDuration = false, IsHiddenOnClient = false } },
       { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Varus", BuffName = "Internal_50MS", BuffAddType = BUFF_RENEW_EXISTING,
-        StacksExclusive = true, BuffType = BUFF_Internal, MaxStack = 1, NumberOfStacks = 1, Duration = 0.5, BuffVarsTable = "NextBuffVars", TickRate = 0,
+        StacksExclusive = true, BuffType = BUFF_Internal, MaxStack = 1, NumberOfStacks = 1, Duration = 1, BuffVarsTable = "NextBuffVars", TickRate = 0,
         CanMitigateDuration = false, IsHiddenOnClient = true } },
-      { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Varus", BuffName = "GrievousWound", BuffAddType = BUFF_RENEW_EXISTING,
-        StacksExclusive = true, BuffType = BUFF_CombatDehancer, MaxStack = 1, NumberOfStacks = 1, Duration = 0.5, BuffVarsTable = "NextBuffVars", TickRate = 0,
-        CanMitigateDuration = false, IsHiddenOnClient = false } },
+      { Function = BBIf, Params = { Src1Var = "Unit", CompareOp = CO_IS_TYPE_HERO }, SubBlocks = {
+        { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Varus", BuffName = "GrievousWound", BuffAddType = BUFF_RENEW_EXISTING,
+          StacksExclusive = true, BuffType = BUFF_CombatDehancer, MaxStack = 1, NumberOfStacks = 1, Duration = 1, BuffVarsTable = "NextBuffVars", TickRate = 0,
+          CanMitigateDuration = false, IsHiddenOnClient = false } },
+      } },
+      { Function = BBElse, Params = {}, SubBlocks = {
+        { Function = BBSpellBuffAdd, Params = { TargetVar = "Unit", AttackerVar = "Varus", BuffName = "VarusGrieviousWoundsMinion", BuffAddType = BUFF_RENEW_EXISTING,
+          StacksExclusive = true, BuffType = BUFF_CombatDehancer, MaxStack = 1, NumberOfStacks = 1, Duration = 1, BuffVarsTable = "NextBuffVars", TickRate = 0,
+          CanMitigateDuration = false, IsHiddenOnClient = false } },
+      } },
     } },
     { Function = BBIf, Params = { Src1Var = "Struck", Src1VarTable = "InstanceVars", Value2 = 0, CompareOp = CO_EQUAL }, SubBlocks = {
       { Function = BBSetVarInTable, Params = { DestVar = "Struck", DestVarTable = "InstanceVars", SrcValue = 1 } },
