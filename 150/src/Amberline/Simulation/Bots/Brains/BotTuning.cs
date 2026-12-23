@@ -109,6 +109,12 @@ public sealed record BotTuning
     public bool Breaches { get; init; } = true;
     /// <summary>1.0.0.150 (owner, 22 December 2026: "even 37 minutes is long"): on the Rift a won fight is used, by Baron, by the base, by all who live (TeamMind.Rout).</summary>
     public bool Closes { get; init; } = true;
+    /// <summary>
+    /// 1.0.0.150 (23 December 2026): no man up, a team that has opened the base takes the other lanes' turrets before it goes for the nexus's
+    /// (TeamMind.Later). It opened the middle at 16 minutes, mostly with all six turrets of the side lanes standing, and went in 100 times in 16 games for
+    /// about four turrets. With this the 16 games last 27.5 minutes instead of 32.2.
+    /// </summary>
+    public bool Widens { get; init; } = true;
     /// <summary>1.0.0.150 (23 December 2026): the same for a team of three on the Twisted Treeline, where it has its own numbers (TeamMind.Treeline.cs).</summary>
     public bool TreelineWins { get; init; } = true;
     /// <summary>
@@ -195,6 +201,7 @@ public sealed record BotTuning
     {
         ["hard@treeline"] = Bolder,
         ["hard@oldtreeline"] = Bolder,
+        ["hard@dominion"] = Firmer,
     };
 
     /// <summary>
@@ -207,6 +214,13 @@ public sealed record BotTuning
         TeamEngage = 0.0, TeamKeep = -0.5, TeamLeave = -0.8, TeamStay = -0.5, TeamJoin = 9.0, TeamSpent = 0.2,
         AllinHealthFloor = 0.12, RetreatLow = 0.12, OutnumberedHealth = 0.35, ThreatHealth = 0.25, FightReach = 1100.0, FightOdds = 1.7,
     };
+
+    /// <summary>
+    /// 1.0.0.150 (23 December 2026): five a side on the Crystal Scar. A fight at even strength was mostly poked at or left. It goes
+    /// into one and stays in it longer; a lost one is still left. Against the bots without it: 24 games won and 8 lost, sides swapped. The games are hardly
+    /// bloodier for it: 1.55 kills a minute between two such teams, 1.40 before, where a game of 1.0.0.152 has 4.4.
+    /// </summary>
+    private static BotTuning Firmer(BotTuning tuning) => tuning with { TeamEngage = 0.0, TeamKeep = -0.5, TeamLeave = -0.8, TeamStay = -0.4 };
 
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
 
