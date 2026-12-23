@@ -435,9 +435,12 @@ public sealed class BbItemModule
             var missileId = system.World.Allocate(UnitType.Missile);
             var at = Ground(system, child.Position);
             var info = Announce(missileId, at, Ground(system, child.End), Array.Empty<SpellCastTarget>());
-            if (system.Effects.IsReferenceReady(caster)) system.Effects.SendCast(caster, info);
+            // 1.0.0.150: the placement of a ward reaches every client as its missile's packet alone. Riot's 1.0.0.150 replays: 258 missile packets of
+            // ItemPlacementMissile and no cast answer, for 253 wards placed.
+            if (system.Effects.IsReferenceReady(caster)) system.Effects.SendInstantMissileCast(caster, info);
             var line = new BbLineMissile(Forget, host, script, name, caster, child.Frame.SpellSlot, rank, info,
-                wait, child.End, data, flags, launchFrom: child.CastPosition, itemId: child.Frame.ItemId, launchHeight: child.CastHeight);
+                wait, child.End, data, flags, launchFrom: child.CastPosition, itemId: child.Frame.ItemId, launchHeight: child.CastHeight,
+                createdByMissilePacket: true);
             _lines.Add(line);
             system.EnqueueSharedProjectile(line);
             return;
@@ -942,6 +945,18 @@ public sealed class BbItemModule
                 Caster = caster, SpellSlot = slot, SpellName = spellName, ItemId = binding.Id,
             });
         }
+    }
+
+    /// <summary>
+    /// <c>BuffOnLaunchMissile</c> of the buffs this module's scripts put on the caster, when a missile of another module's spell leaves it. A module's
+    /// router only holds the buffs its own scripts added, and a champion's missile runs its champion's router (<see cref="BbMissileFlight.Launch"/>).
+    /// The one user is 1.0.0.150's Augment: Power: Items/3196.luaobj adds <c>ViktorAugmentQ</c>, whose hook gives the movement speed when
+    /// <c>ViktorPowerTransfer</c>'s missile leaves (150/scripts/Patches/ViktorAugmentQ.lua). A missile of this module ran the hook already.
+    /// </summary>
+    internal void OnMissileLaunched(BbMissileFlight flight, BbSpellHost launcher, Entity? target)
+    {
+        if (_router is null || ReferenceEquals(launcher, _host)) return;
+        _router.RunLaunchMissile(flight, target);
     }
 
     /// <summary>

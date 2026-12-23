@@ -288,6 +288,91 @@ public static class OldChampionsStoZChecks
         TestAssert.True(lasted is >= 3.0 - 0.02 and <= 3.0 + 0.267 + 0.02, $"the haste lasts 3 s and ends on Viktor's next pass ({lasted:0.000})");
         TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed");
     }
+
+    /// <summary>
+    /// The same with the item bought in the shop, as a player has it. Items/3196.luaobj puts ViktorAugmentQ on him, so the buff is the item module's
+    /// and the missile his champion module's: from 19 to 23 December 2026 the launch never reached the buff and the item gave no movement speed.
+    /// A basic attack, Gravity Field, Death Ray and Chaos Storm give none (1.0.0.136, "Fixed a bug where Viktor could gain the movement speed from
+    /// Power Transfer without actually casting the spell"), and the bonus is there again after a death.
+    /// </summary>
+    [Check("authored150.viktor-augment-power-bought-in-the-shop-gives-its-haste")]
+    public static void AugmentPowerBoughtInTheShop()
+    {
+        using var match = Arena("Viktor");
+        match.Learn(1);
+        match.Hero.SpellRanks[3] = 1;
+        match.Advance(0.5);
+        var capture = Observe(match, Team.Order, match.Hero);
+        TestAssert.Equal(3200, match.Hero.Inventory[0]!.ItemId, "Viktor starts with the Hex Core");
+        match.Hero.Position = MapDefinitions.ShopPosition(Team.Order);
+        match.Hero.Gold = 1000;
+        var order = new byte[9];
+        order[0] = 0x88;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(order.AsSpan(1), match.Hero.NetId);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(order.AsSpan(5), 3196u);
+        TestAssert.True(match.Runtime.Dependencies.Shop.Dispatch(match.Runtime.Session.Participants[0], match.Hero, order), "Augment: Power is bought");
+        TestAssert.Equal(3196, match.Hero.Inventory[0]!.ItemId, "it takes the Hex Core's place");
+        bool Hasted() => match.Hero.Buffs.Any(buff => buff.Name == "Haste");
+
+        void PowerTransfer(string when)
+        {
+            match.Hero.Position = new Position2(7000, 7000);
+            match.Foe.Position = new Position2(7400, 7000);
+            match.Foe.Health = match.Foe.MaxHealth;
+            match.Refill();
+            match.Advance(0.5);
+            var speed = match.Hero.Speed;
+            TestAssert.False(Hasted(), $"no haste before the cast ({when})");
+            TestAssert.True(match.Cast(0, match.Foe), $"Power Transfer is cast ({when})");
+            double? from = null, to = null;
+            for (var step = 0; step < 180 && to is null; step++)
+            {
+                match.Advance(Step);
+                if (from is null && Hasted())
+                {
+                    from = match.Now;
+                    TestAssert.Near(speed * 1.3, match.Hero.Speed, 1.0, $"30% movement speed ({when})");
+                }
+                if (from is not null && !Hasted()) to = match.Now;
+            }
+            TestAssert.True(from is not null && to is not null, $"the haste comes and goes ({when}): {from} {to}");
+            TestAssert.True(to!.Value - from!.Value is >= 3.0 - 0.04 and <= 3.0 + 0.267 + 0.04, $"it lasts 3 s ({when}): {to.Value - from.Value:0.000}");
+            TestAssert.Near(speed, match.Hero.Speed, 1.0, $"the speed is his own again ({when})");
+        }
+
+        PowerTransfer("bought");
+        var name = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(name, Amberline.Network.Protocol.SpellPackets.BuffNameHash("Haste"));
+        TestAssert.True(capture.Packets.Any(entry => entry.Packet.Plaintext.Span.IndexOf(name) >= 0), "the client is told of the Haste buff");
+
+        void NoHaste(string what, Action act)
+        {
+            match.Refill();
+            act();
+            for (var step = 0; step < 60; step++)
+            {
+                match.Advance(Step);
+                TestAssert.False(Hasted(), $"{what} gives no movement speed");
+            }
+        }
+        NoHaste("a basic attack", () => match.Runtime.Combat.QueueBasicAttack(match.Hero, match.Foe));
+        NoHaste("Gravity Field", () => TestAssert.True(match.Cast(1, at: match.Foe.Position), "W is cast"));
+        NoHaste("Death Ray", () => TestAssert.True(match.Runtime.Spells.HandleCastRequest(match.Hero,
+            new SpellCastRequest(2, false, new Position3(7200, 0, 7000), new Position3(7900, 0, 7000), 0), match.Now), "E is cast"));
+        NoHaste("Chaos Storm", () => TestAssert.True(match.Cast(3, at: match.Foe.Position), "R is cast"));
+
+        match.Hero.Health = 1.0;
+        match.Runtime.Combat.Kill(match.Hero, match.Foe.NetId);
+        TestAssert.False(match.Hero.Alive, "Viktor is dead");
+        match.Runtime.Combat.ScheduleRespawn(match.Hero);
+        match.Advance(5.0);
+        TestAssert.True(match.Runtime.Combat.RespawnImmediately(match.Hero), "he respawns");
+        TestAssert.True(match.Hero.Alive, "he is back");
+        match.Advance(3.5);
+        PowerTransfer("after a death");
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed");
+    }
+
     /// <summary>Gravity Field stays when Viktor dies (1.0.0.136, "Fixed a bug where it disappeared when Viktor died"): it still slows the foe.</summary>
     [Check("authored150.viktor-gravity-field-outlives-viktor")]
     public static void GravityFieldOutlivesViktor()
@@ -338,6 +423,56 @@ public static class OldChampionsStoZChecks
         TestAssert.True(HitsOn(match, "Foe").Count > hitsAtDeath, "it still hits the foe");
         TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed");
     }
+
+    /// <summary>
+    /// The storm is a TempMovableChar, whose model is Maokai's sapling: ViktorExpirationTimer hides it, and kills it from its own OnBuffDeactivate.
+    /// Its corpse stays hidden. Riot's word for it is 0x19007 (CanAttack, CanCast, CanMove, Ghosted, NoRender, ForceRenderParticles) from the
+    /// creation to the end, for the 13 storms of a 1.0.0.148 replay. Before 23 December 2026 the corpse was sent with 7 and a sapling stood on the
+    /// champion the storm followed.
+    /// </summary>
+    [Check("authored150.viktor-chaos-storm-stays-hidden-as-a-corpse")]
+    public static void ChaosStormStaysHiddenAsACorpse()
+    {
+        using var match = Arena("Viktor");
+        match.Learn(1);
+        match.Hero.SpellRanks[3] = 1;
+        match.Refill();
+        match.Advance(0.2);
+        var capture = Observe(match, Team.Chaos, match.Foe);
+        TestAssert.True(match.Cast(3, at: match.Foe.Position), "R is cast at the foe");
+        match.Advance(1.0);
+        var storm = match.Runtime.World.Entities.Values.First(entity => entity.Alive && entity.Buffs.Any(buff => buff.Name == "ViktorChaosStormAOE"));
+        match.Advance(8.0);
+        TestAssert.False(storm.Alive, "the storm is over");
+        TestAssert.Equal(0, storm.Buffs.Count, "its buffs went with it");
+
+        var sinceDeath = 0;
+        var died = false;
+        var words = new List<uint>();
+        foreach (var packet in capture.Packets.Select(entry => entry.Packet.Plaintext))
+        {
+            if (packet.Length >= 5 && packet.Span[0] == 0xA7 && System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(packet.Span[1..]) == storm.NetId)
+                died = true;
+            if (MinionActionWord(packet.Span, storm.NetId) is not { } word) continue;
+            words.Add(Amberline.Network.Protocol.Patch150Wire.ActionState150(word));
+            if (died) sinceDeath++;
+        }
+        TestAssert.True(died, "the client is told of the death");
+        TestAssert.True(sinceDeath > 0, "the storm's state is sent again at its death (its deactivation writes Targetable and Invulnerable)");
+        TestAssert.True(words.All(word => word == 0x19007u), "every ActionState of the storm is Riot's: " + string.Join(" ", words.Select(word => word.ToString("X"))));
+        TestAssert.Equal(0, match.Module.ScriptFailures.Count, "no script failed");
+    }
+
+    /// <summary>The ActionState (132 layout, set 1 bit 4) of a one-unit minion replication block (0xCD), or null when the block carries none.</summary>
+    private static uint? MinionActionWord(ReadOnlySpan<byte> packet, uint netId)
+    {
+        if (packet.Length < 19 || packet[0] != 0xCD || packet[9] != 1 || (packet[10] & 0x02) == 0 || (packet[10] & 0x01) != 0 ||
+            System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(packet[11..]) != netId) return null;
+        var mask = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(packet[15..]);
+        if ((mask & 1u << 4) == 0) return null;
+        return System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(packet[(19 + 4 * System.Numerics.BitOperations.PopCount(mask & 0xFu))..]);
+    }
+
     /// <summary>Crushing Blow adds 125 attack range for the armed attack (1.0.0.147b); the range goes back once the attack is spent.</summary>
     [Check("authored150.wukong-crushing-blow-adds-125-attack-range")]
     public static void CrushingBlowAddsRange()
