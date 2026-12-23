@@ -229,6 +229,14 @@ public sealed partial class CombatService : IEndOfGameEngine
     /// route through the swing, and the next route of the chase started from wherever the client had walked to.
     /// </summary>
     public Action<Entity>? HeroSwingStopPath150 { get; set; }
+    /// <summary>
+    /// Patch 150: the same stop for a lane minion. The stock client ends the walk of a unit as soon as its attack arrives and seats it
+    /// on the attack's position; the server went on walking the minion through the windup (0.4-0.5 s) and only then stopped it, 100 to
+    /// 170 units further, where the client then had to put it. Riot's servers stopped every minion whose attack cut a live route, one or
+    /// two frames after the attack, within 60 units of the attack's position (spectator replays 97b41d48, 1.0.0.150, 4204 attacks, and
+    /// 01793f40, 1.0.0.151, 7433 attacks).
+    /// </summary>
+    public Action<Entity>? MinionSwingStop150 { get; set; }
 
     /// <summary>
     /// Restores the authoritative combat clock when a match snapshot or a
@@ -353,8 +361,10 @@ public sealed partial class CombatService : IEndOfGameEngine
         if (_walkStopDue.Remove(attacker.NetId)) _walkStopNextStep.Add(attacker.NetId);
         // Batch 803: the client times a 0x0D with the delay offsets of the attack slot its slot byte names (HeroAttackTimings.ForSwing). A swing
         // sent as a cast (Sivir's Ricochet) carries its own cast and total times in the cast packet (BbHookRouter), which keep the base attack's.
+        var slot = AttackSlots150.Slot(attacker, result.Outcome, animation);
         var (period, windup) = sentAsCast ? (attacker.AttackPeriod, attacker.AttackWindup)
-            : HeroAttackTimings.ForSwing(attacker, _gameData, AttackSlots150.Slot(attacker, result.Outcome, animation));
+            : HeroAttackTimings.ForSwing(attacker, _gameData, slot);
+        var missileSpeed = sentAsCast ? attacker.MissileSpeed : AttackMissiles150.ForSwing(attacker, _gameData, slot);
         attacker.AttackCooldown = Math.Max(0.0, AttackTimer150.Period(attacker, period, _world) - lateness);
         windup = Math.Max(0.0, windup - lateness);
         if (result.Damage <= 0.0 && !result.Missed && !result.Dodged)
@@ -366,7 +376,7 @@ public sealed partial class CombatService : IEndOfGameEngine
         var queued = new PendingHit(attacker.NetId, target.NetId, result.Damage,
             DamageType.Physical, DamageSourceKind.Basic, windup,
             // A CastType 0 attack (both shrine spells, on either map) carries no flight (TurretRules.StatsFor): it lands at the windup's end.
-            attacker.Position, attacker.MissileSpeed, missileNetId, Outcome: result.Outcome)
+            attacker.Position, missileSpeed, missileNetId, Outcome: result.Outcome)
         {
             TargetChampionDeaths = target.ChampionDeaths,
             TargetYorickRevival = target.YorickRevival,
@@ -1176,7 +1186,8 @@ public sealed partial class CombatService : IEndOfGameEngine
         // The stop of a walk a swing cut leaves one step after the swing (Riot's most frequent spacing, HeroSwingStopPath150), unless
         // the hero walks again by then (a new order's route already replaced the walk on the clients).
         foreach (var netId in _walkStopNextStep)
-            if (_world.Get(netId) is { Alive: true, Target: null, Waypoints.Count: 0 } stopped) HeroSwingStopPath150?.Invoke(stopped);
+            if (_world.Get(netId) is { Alive: true, Target: null, Waypoints.Count: 0 } stopped)
+                (stopped.UnitType == UnitType.Minion ? MinionSwingStop150 : HeroSwingStopPath150)?.Invoke(stopped);
         _walkStopNextStep.Clear();
         foreach (var attacker in _world.Entities.Values.Where(entity => entity.Alive).ToArray())
         {
@@ -1310,7 +1321,14 @@ public sealed partial class CombatService : IEndOfGameEngine
                     _routedHeroes.Remove(attacker.NetId);
                     _plantedHeroSwings[attacker.NetId] = target.NetId;
                 }
-                else QueueBasicAttack(attacker, target, null, committed);
+                else if (QueueBasicAttack(attacker, target, null, committed) && attacker.UnitType == UnitType.Minion &&
+                         attacker.ForcedMove is null && (attacker.Waypoints.Count > 0 || attacker.Target is not null))
+                {
+                    // The minion swings where it stands, as on the clients (MinionSwingStop150).
+                    attacker.Waypoints.Clear();
+                    attacker.Target = null;
+                    _walkStopNextStep.Add(attacker.NetId);
+                }
             }
         }
         // A planted swing that did not go out (its target died or left, a cast took the step) still ends the walk the server dropped.

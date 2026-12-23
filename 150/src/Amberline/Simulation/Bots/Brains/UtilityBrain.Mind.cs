@@ -123,7 +123,7 @@ public sealed partial class UtilityBrain
         }
         var me = o.Self.Unit;
         // The nexus falls first: nobody fights nor leaves.
-        if (_errand is { Kind: TeamMind.Errand.Press, Why: "end" } && Distance(_errand.At, me.Position) < 1800.0)
+        if (_errand is { Kind: TeamMind.Errand.Press, Why: "end" } && Distance(_errand.At, me.Position) < (TeamMind.Breaches(Tuning, o) ? 3000.0 : 1800.0))
         {
             bestAllin = bestTrade = 0.0;
             _scores[(int)Option.Retreat] = 0.0;
@@ -159,7 +159,7 @@ public sealed partial class UtilityBrain
                 var best = double.MaxValue;
                 foreach (var e in o.Enemies)
                 {
-                    if (e.Dead || !e.Targetable || e.Kind != UnitKind.Hero) continue;
+                    if (e.Dead || !e.Targetable || e.Kind != UnitKind.Hero || (Tuning.CastSense && e.InvulnerableFor > 1.0)) continue;
                     var away = Math.Max(0.0, Distance(e.Position, me.Position) - Strike(e));
                     if (away > 900.0 || OffPoint(o, e) || (UnderEnemyTurret(o, e.Position, 0.0) && !(edge > 0.6 && hp > 0.5) && !Dive(o, e))) continue;
                     if (o.Lanes.Count == 3 && Distance(e.Position, o.EnemyFountain) < 1500.0) continue;
@@ -168,7 +168,7 @@ public sealed partial class UtilityBrain
                         Distance(e.Path[^1], me.Position) > Distance(e.Position, me.Position) + 50.0;
                     if (gone && !(e.HealthFraction < 0.35 && away < 450.0)) continue;
                     var cost = e.Health * (1.0 + Math.Max(e.Armor, e.SpellBlock) / 100.0) * (1.0 + away / 500.0) * (e.Id == _call.Focus ? 0.55 : 1.0) *
-                        (e.Class is ChampionClass.Tank ? 1.3 : 1.0) * (e.Id == _focus ? 0.85 : 1.0);
+                        (e.Class is ChampionClass.Tank ? 1.3 : 1.0) * (e.Id == _focus ? 0.85 : 1.0) + (Tuning.CastSense && e.UndyingFor > 1.0 ? e.MaxHealth : 0.0);
                     if (cost < best) (best, pick) = (cost, e);
                 }
                 if (pick is null) { bestAllin = 0.0; return; }

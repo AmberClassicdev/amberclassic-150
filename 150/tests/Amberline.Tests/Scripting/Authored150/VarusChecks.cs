@@ -1,4 +1,5 @@
 using Amberline.Core;
+using Amberline.Core.Buffs;
 using Amberline.Data;
 using Amberline.Network.Protocol;
 using Amberline.Simulation;
@@ -145,6 +146,42 @@ public static partial class ChampionLiveRegressionChecks
         TestAssert.True(HasBuff150(annie, "Slow"), "slowed");
     }
 
+    /// <summary>
+    /// Hail of Arrows hurts when it lands. Riot's replays (none of Varus in 1.0.0.150; 1.0.0.151 and 152, 257 volleys whose damage was seen): the damage left
+    /// with the landing effect VarusEAOE, never after it, 0.745 s (median) after the cast answer (1.0.0.146 and 147 the same, 27 volleys). Here the
+    /// volley lands 0.80 s after the answer: a missile a script launches leaves on the step after the cast frame, for every champion.
+    /// </summary>
+    [Check("scripting.authored150-varus-e-hurts-on-the-step-its-volley-lands")]
+    public static void VarusEDamageAtTheLanding()
+    {
+        const double step = 1.0 / 30.0;
+        var failures = new List<string>();
+        // The cast moves against the units' 0.25 s update pass, one step at a time.
+        for (var phase = 0; phase < 8; phase++)
+        {
+            using var match = new Match("Varus", Team.Order, enemyChampion: "Annie");
+            var varus = match.Hero(0);
+            var annie = match.Hero(1);
+            annie.Position = new Position2(varus.Position.X + 500.0, varus.Position.Z);
+            RealHealth150(match, annie);
+            for (var i = 0; i < phase; i++) match.Runtime.Tick(step);
+            var start = match.Runtime.Spells.CurrentTime;
+            TestAssert.True(Cast150(match, varus, 2, annie.Position), "Hail of Arrows");
+            double? landed = null, hurt = null;
+            var health = annie.Health;
+            for (var i = 0; i < 45 && hurt is null; i++)
+            {
+                match.Runtime.Tick(step);
+                var at = match.Runtime.Spells.CurrentTime - start;
+                if (landed is null && match.Runtime.World.Entities.Values.Any(unit => HasBuff150(unit, "VarusEMissile"))) landed = at;
+                if (annie.Health < health - 1.0) hurt = at;
+            }
+            if (landed is null || hurt is null || Math.Abs(hurt.Value - landed.Value) > 1e-6 || landed.Value is < 0.7 or > 0.84)
+                failures.Add($"phase {phase}: landed {landed:0.000}, hurt {hurt:0.000}");
+        }
+        TestAssert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
     /// <summary>The blasts reach as far as Riot's did in the replays, further than the aiming circle of their records (235, 180, 220).</summary>
     [Check("scripting.authored150-varus-syndra-zyra-blasts-reach-past-their-aiming-circle")]
     public static void BlastRadii()
@@ -179,6 +216,7 @@ public static partial class ChampionLiveRegressionChecks
         var rooted = false;
         for (var i = 0; i < 60 && !rooted; i++) { match.Runtime.Tick(1.0 / 30.0); rooted = HasBuff150(first, "VarusRRoot"); }
         TestAssert.True(rooted, "the first champion is rooted");
+        TestAssert.True(HasBuff150(second, "VarusRSecondary"), "the tendril leaves for the second on the step the root lands (Riot's replays, 83 of 83)");
         TestAssert.Near(Mitigated150(RawEffect150("VarusR", 1, 1) + Ap150(varus, "VarusR"), first.SpellBlock), before - first.Health, 2.0, "the tendril's damage");
         var spread = false;
         for (var i = 0; i < 45 && !spread; i++) { match.Runtime.Tick(1.0 / 30.0); spread = HasBuff150(second, "VarusRRoot"); }
@@ -225,7 +263,7 @@ public static partial class ChampionLiveRegressionChecks
         TestAssert.False(HasBuff150(varus, "VarusQ"), "over");
     }
 
-    // the owner, 0.1.17: "le Q de Varus reste bloqué parfois même après relâchement". A key let go within the cast's windup sends its release
+    // The project owner, 0.1.17: "le Q de Varus reste bloqué parfois même après relâchement". A key let go within the cast's windup sends its release
     // before the charge buff exists; the press, not the cast, clears an earlier release (SpellSystem.NoteChargePress), so it still fires.
     [Check("scripting.authored150-varus-q-a-release-during-the-windup-still-fires")]
     public static void VarusQEarlyRelease()
@@ -249,7 +287,147 @@ public static partial class ChampionLiveRegressionChecks
         TestAssert.True(HasBuff150(varus, "VarusQ"), "the second charge holds until its own release");
     }
 
-    // the owner, 20 December 2026: "Piercing arrow reste lock après l'utilisation" (the bow stays drawn and the cast bar up after the shot).
+    // The project owner, 22 December 2026 (0.1.28, Twisted Treeline): the bow stays drawn. A press of Q inside another spell's windup is held until that
+    // spell's cast frame and handled a second time then; a key let go in between had its release cleared by that second handling.
+    [Check("scripting.authored150-varus-q-pressed-and-released-inside-another-windup-still-fires")]
+    public static void VarusQReleasedWhileHeld()
+    {
+        using var match = new Match("Varus", Team.Order, enemyChampion: "Annie");
+        var varus = match.Hero(0);
+        var annie = match.Hero(1);
+        annie.Position = new Position2(varus.Position.X + 700.0, varus.Position.Z);
+        RealHealth150(match, annie);
+        TestAssert.True(Press150(match, 0, 2, new Position2(varus.Position.X, varus.Position.Z + 600.0)), "Hail of Arrows");
+        match.Runtime.Tick(1.0 / 30.0);
+        TestAssert.True(Press150(match, 0, 0, annie.Position), "Q pressed inside its windup is held");
+        match.Runtime.Tick(1.0 / 30.0);
+        TestAssert.True(varus.SpellCooldowns[0] <= 0.0, "Q has not been cast yet");
+        Charge150(match, 0, 0, annie.Position, released: true);
+        var drops = Drops150(match, annie, 2.0);
+        TestAssert.False(HasBuff150(varus, "VarusQ"), "the bow is not left drawn");
+        TestAssert.Equal(1, drops.Count, "the arrow flies: " + string.Join(", ", drops));
+        // The release belongs to that press only: the next one charges until its own.
+        varus.SpellCooldowns[0] = 0;
+        varus.Mana = varus.MaxMana;
+        TestAssert.True(Press150(match, 0, 0, annie.Position), "second press");
+        Drops150(match, annie, 0.6);
+        TestAssert.True(HasBuff150(varus, "VarusQ"), "the second charge holds until its own release");
+    }
+
+    // The project owner, 22 December 2026 (0.1.28): the bow stays drawn. The 1.0.0.150 client watches its active cast while a charge runs (0x837e20): once
+    // another cast, an attack included, takes that place it drops the charge without sending the key's release (11 of 25 charges of that match sent
+    // none). Riot's Varus never attacked while he held the bow: 0 attack packets in 408 charges against 4467 outside them (1.0.0.151 and 152).
+    [Check("scripting.authored150-varus-q-no-attack-starts-while-the-bow-is-drawn")]
+    public static void VarusQNoAttack()
+    {
+        var failures = new List<string>();
+        foreach (var ordered in new[] { "before", "during" })
+        {
+            using var match = new Match("Varus", Team.Order, enemyChampion: "Annie");
+            var varus = match.Hero(0);
+            var annie = match.Hero(1);
+            annie.Position = new Position2(varus.Position.X + 400.0, varus.Position.Z);
+            RealHealth150(match, annie);
+            int Attacks() => match.Captures[0].Packets.Count(packet => packet.Plaintext.Span[0] is 0x0D or 0x1D &&
+                BitConverter.ToUInt32(packet.Plaintext.Span[1..]) == varus.NetId);
+            if (ordered == "before") { Attack150(match, 0, annie); match.Runtime.Tick(1.0); }
+            match.Clear();
+            TestAssert.True(Press150(match, 0, 0, annie.Position), "press");
+            for (var i = 0; i < 30 && !HasBuff150(varus, "VarusQ"); i++) match.Runtime.Tick(1.0 / 30.0);
+            TestAssert.True(HasBuff150(varus, "VarusQ"), "charging");
+            match.Clear();
+            if (ordered == "during") Attack150(match, 0, annie);
+            for (var i = 0; i < 75; i++) match.Runtime.Tick(1.0 / 30.0);
+            TestAssert.True(HasBuff150(varus, "VarusQ"), "still charging");
+            if (Attacks() != 0) failures.Add($"attack ordered {ordered} the charge: {Attacks()} attacks while the bow is drawn");
+            Charge150(match, 0, 0, annie.Position, released: true);
+            for (var i = 0; i < 10; i++) match.Runtime.Tick(1.0 / 30.0);
+            TestAssert.False(HasBuff150(varus, "VarusQ"), "released");
+            match.Clear();
+            Attack150(match, 0, annie);
+            for (var i = 0; i < 60; i++) match.Runtime.Tick(1.0 / 30.0);
+            if (Attacks() == 0) failures.Add($"attack ordered {ordered} the charge: no attack after the shot");
+        }
+        TestAssert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
+    // Riot's Varus cast no other spell while he held the bow (408 charges, 1.0.0.151 and 152), and a cast answer inside a charge loses the release too.
+    [Check("scripting.authored150-varus-q-no-other-spell-while-the-bow-is-drawn")]
+    public static void VarusQNoOtherSpell()
+    {
+        using var match = new Match("Varus", Team.Order, enemyChampion: "Annie");
+        var varus = match.Hero(0);
+        var annie = match.Hero(1);
+        annie.Position = new Position2(varus.Position.X + 700.0, varus.Position.Z);
+        RealHealth150(match, annie);
+        int Answers() => match.Captures[0].Packets.Count(packet => packet.Plaintext.Span[0] == SpellPackets.CastSpellAnswerOpcode &&
+            BitConverter.ToUInt32(packet.Plaintext.Span[1..]) == varus.NetId);
+        TestAssert.True(Press150(match, 0, 0, annie.Position), "press");
+        // One press inside the bow's own windup, one once it is drawn.
+        Press150(match, 0, 2, annie.Position);
+        for (var i = 0; i < 30 && !HasBuff150(varus, "VarusQ"); i++) match.Runtime.Tick(1.0 / 30.0);
+        TestAssert.True(HasBuff150(varus, "VarusQ"), "charging");
+        match.Clear();
+        for (var i = 0; i < 15; i++) match.Runtime.Tick(1.0 / 30.0);
+        Press150(match, 0, 2, annie.Position);
+        for (var i = 0; i < 30; i++) match.Runtime.Tick(1.0 / 30.0);
+        TestAssert.Equal(0, Answers(), "no other spell is answered while the bow is drawn");
+        TestAssert.True(varus.SpellCooldowns[2] <= 0.0, "Hail of Arrows is not spent");
+        Charge150(match, 0, 0, annie.Position, released: true);
+        for (var i = 0; i < 20; i++) match.Runtime.Tick(1.0 / 30.0);
+        TestAssert.False(HasBuff150(varus, "VarusQ"), "released");
+        TestAssert.True(Press150(match, 0, 2, annie.Position), "Hail of Arrows casts again after the shot");
+        for (var i = 0; i < 10; i++) match.Runtime.Tick(1.0 / 30.0);
+        TestAssert.True(varus.SpellCooldowns[2] > 0.0, "and is spent");
+    }
+
+    // Riot's servers ended the charge in the frame of a silence, a taunt or a stun on Varus and when the hold ran out (1.0.0.151 and 152 replays): VarusQExpire,
+    // half the mana back and the unit's stop, on which the client lets go of the bow. A slow leaves the charge running.
+    [Check("scripting.authored150-varus-q-a-control-or-the-end-of-the-hold-stops-the-charge")]
+    public static void VarusQInterrupted()
+    {
+        var failures = new List<string>();
+        foreach (var type in new BuffType?[] { BuffType.Stun, BuffType.Silence, BuffType.Taunt, BuffType.Slow, null })
+        {
+            using var match = new Match("Varus", Team.Order, enemyChampion: "Annie");
+            var varus = match.Hero(0);
+            var annie = match.Hero(1);
+            annie.Position = new Position2(varus.Position.X + 2500.0, varus.Position.Z);
+            var full = varus.Mana;
+            TestAssert.True(Press150(match, 0, 0, annie.Position), "press");
+            for (var i = 0; i < 30; i++) match.Runtime.Tick(1.0 / 30.0);
+            TestAssert.True(HasBuff150(varus, "VarusQ"), "charging");
+            var spent = varus.Mana;
+            match.Clear();
+            if (type is { } control) match.Runtime.Buffs.AddBuff(varus, control.ToString(), control, 1.0, annie.NetId);
+            for (var i = 0; i < (type is null ? 120 : 6); i++) match.Runtime.Tick(1.0 / 30.0);
+            var over = !HasBuff150(varus, "VarusQ");
+            var stops = match.Captures[0].Packets.Count(packet => packet.Plaintext.Span[0] == 0x39 && BitConverter.ToUInt32(packet.Plaintext.Span[1..]) == varus.NetId);
+            var back = varus.Mana - spent;
+            var cost = full - spent;
+            var ends = type is not BuffType.Slow;
+            if (over != ends || (stops > 0) != ends || (back > cost * 0.4) != ends)
+                failures.Add($"{type?.ToString() ?? "hold"}: over {over}, stops {stops}, mana back {back:0.0} of {cost:0.0}");
+        }
+        TestAssert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
+    // The cast request a client sends (0xA3), through the session's dispatcher, which holds a press inside a windup.
+    private static bool Press150(Match match, int seat, int slot, Position2 at)
+    {
+        var payload = new byte[34];
+        payload[0] = 0xA3;
+        BitConverter.TryWriteBytes(payload.AsSpan(1), match.Hero(seat).NetId);
+        payload[5] = (byte)(slot << 1);
+        foreach (var offset in new[] { 6, 18 })
+        {
+            BitConverter.TryWriteBytes(payload.AsSpan(offset), (float)at.X);
+            BitConverter.TryWriteBytes(payload.AsSpan(offset + 8), (float)at.Z);
+        }
+        return match.Runtime.Session.DispatchGameplay(seat + 1, 1, payload, match.Runtime.Dependencies.Gameplay);
+    }
+
+    // The project owner, 20 December 2026: "Piercing arrow reste lock après l'utilisation" (the bow stays drawn and the cast bar up after the shot).
     // Riot's 1.0.0.151 servers sent VarusQ's cast answer a second time at the release, flagged isEndCharge (@9 bit 0 on the 150 wire), with
     // the charge's own cast info: the client ends the charge only on it (SpellPackets.CastSpellAnswerEndCharge).
     [Check("scripting.authored150-varus-q-release-sends-the-end-of-charge-cast-answer")]
@@ -292,5 +470,66 @@ public static partial class ChampionLiveRegressionChecks
         TestAssert.Equal(end.Length + 1, wire.Length, "the flag byte inserted");
         var pressWire = Patch150Wire.ToClient(press[0].Channel, press[0].Plaintext.Span)!;
         TestAssert.Equal(0, (int)pressWire[9], "the press's answer is not an end of charge");
+    }
+
+    // His Run clip as the client is told it, and a haste (or the hero's own speed at 0) that brings him to a movement speed.
+    private static string? RunClip150(Entity hero) => hero.ScriptAnimationOverrides.GetValueOrDefault("run");
+
+    private static void RunAt150(Match match, Entity hero, double speed)
+    {
+        if (hero.Buffs.FirstOrDefault(b => b.Name == "ProbeHaste") is { } old) match.Runtime.Buffs.RemoveBuff(hero, old.Slot);
+        match.Runtime.Tick(0.1);
+        var raw = speed > 415.0 ? 415.0 + (speed - 415.0) / 0.8 : speed; // the game keeps 80 % of what passes 415
+        if (raw > hero.Speed)
+            match.Runtime.Buffs.AddBuff(hero, "ProbeHaste", BuffType.Haste, 60.0, hero.NetId, new BuffPayload { MoveSpeedPercent = raw / hero.Speed - 1.0 });
+        match.Runtime.Tick(0.6);
+        if (speed > 0.0) TestAssert.Near(speed, hero.Speed, 0.1, "the haste");
+    }
+
+    // Riot's 1.0.0.151 replays (Varus as in 1.0.0.150): "run" from the start, run2 at 380 movement speed and more ("run" at 369.36), Spell1_Walk and
+    // Spell1_Idle in place of his run and his idle for the length of a charge, then the clip of his speed again.
+    [Check("scripting.authored150-varus-run-clip-follows-his-speed")]
+    public static void VarusRun()
+    {
+        foreach (var skin in new[] { 0, 1 })
+        {
+            using var match = new Match("Varus", Team.Order, enemyChampion: "Annie");
+            var varus = match.Hero(0);
+            varus.SkinId = skin;
+            match.Hero(1).Position = new Position2(varus.Position.X + 3000.0, varus.Position.Z);
+            match.Runtime.Tick(0.6);
+            TestAssert.Equal("run", RunClip150(varus), $"skin {skin}: at {varus.Speed}");
+            RunAt150(match, varus, 369.3);
+            TestAssert.Equal("run", RunClip150(varus), $"skin {skin}: at 369.3");
+            RunAt150(match, varus, 380.0);
+            TestAssert.Equal("run2", RunClip150(varus), $"skin {skin}: at 380");
+            match.Clear();
+            match.Runtime.Tick(2.0);
+            TestAssert.False(string.Join("\n", Steps150(match, 0.5)).Contains("SetAnimStates"), $"skin {skin}: sent once, not on every pass");
+            foreach (var fast in new[] { true, false })
+            {
+                if (!fast) RunAt150(match, varus, 0.0);
+                varus.SpellCooldowns[0] = 0.0;
+                var aim = new Position2(varus.Position.X + 900.0, varus.Position.Z);
+                TestAssert.True(Cast150(match, varus, 0, aim), "Piercing Arrow is drawn");
+                match.Runtime.Tick(1.0);
+                TestAssert.True(HasBuff150(varus, "VarusQ"), "charging");
+                TestAssert.Equal("Spell1_Walk", RunClip150(varus), $"skin {skin}, fast {fast}: the walk of the charge");
+                TestAssert.Equal("Spell1_Idle", varus.ScriptAnimationOverrides.GetValueOrDefault("idle1"), $"skin {skin}: the idle of the charge");
+                Charge150(match, 0, 0, aim, released: true);
+                match.Runtime.Tick(0.6);
+                TestAssert.False(HasBuff150(varus, "VarusQ"), "the arrow is gone");
+                TestAssert.Equal(fast ? "run2" : "run", RunClip150(varus), $"skin {skin}, fast {fast}: the clip of his speed again ({varus.Speed})");
+                TestAssert.False(varus.ScriptAnimationOverrides.Keys.Any(key => key.StartsWith("idle", StringComparison.Ordinal)), $"skin {skin}: his own idle again");
+            }
+            // The stub says PersistsThroughDeath: still followed after a death.
+            varus.Alive = false;
+            varus.Health = 0.0;
+            match.Runtime.Combat.ScheduleRespawn(varus);
+            for (var t = 0; t < 90 && !varus.Alive; t++) match.Runtime.Tick(1.0);
+            TestAssert.True(varus.Alive, "Varus is back alive");
+            RunAt150(match, varus, 420.0);
+            TestAssert.Equal("run2", RunClip150(varus), $"skin {skin}: the fast run after a death");
+        }
     }
 }
