@@ -33,7 +33,8 @@ Each file has a `.sha256` beside it.
    Windows Firewall**.
 4. Add users. Choose **Add a user** and send them the invite link and the message it shows.
 
-The full guide is [150/HOSTING.md](150/HOSTING.md). Error codes are in [150/TROUBLESHOOTING.md](150/TROUBLESHOOTING.md).
+The full guide is [150/HOSTING.md](150/HOSTING.md). To host on a Linux server, see
+[A Linux server as a service](150/HOSTING.md#a-linux-server-as-a-service). Error codes are in [150/TROUBLESHOOTING.md](150/TROUBLESHOOTING.md).
 
 ## Join a server
 
