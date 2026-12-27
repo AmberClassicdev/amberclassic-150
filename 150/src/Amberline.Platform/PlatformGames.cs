@@ -28,6 +28,8 @@ public sealed partial class PlatformGames(PlatformAccounts accounts, GameManager
     /// GameDTO's statusOfParticipants).
     /// </summary>
     public TimeSpan PopAcceptTime { get; init; }
+    /// <summary>1.0.0.150 line: the Honor crests a player wears in champion select (<see cref="PlatformKudos.Badges"/>); null for none.</summary>
+    public Func<PlatformAccount, int>? HonorBadges { get; set; }
 
     /// <summary>
     /// Whether a human seat (by account id) may use the cheat commands, asked as each game starts; bot seats never may. The default is the
@@ -184,6 +186,8 @@ public sealed partial class PlatformGames(PlatformAccounts accounts, GameManager
         public int MapId = PlatformStoreCalendar.NormalRiftMapId;
         /// <summary>Batch 669: the mode, when it is not the map's own (Battle Training: map 1 in TUTORIAL, <see cref="GameMaps.IsPlayedIn"/>).</summary>
         public string? Mode;
+        /// <summary><see cref="PlatformGames.HonorBadges"/>, for the GameDTO's participants.</summary>
+        public Func<PlatformAccount, int>? HonorBadges;
         /// <summary>The mode the game is played in: the GameDTO's gameMode and the server's <c>--game-mode</c>.</summary>
         public string GameMode => Mode ?? GameMaps.ModeOf(MapId);
         public string State = "TEAM_SELECT";
@@ -671,7 +675,7 @@ public sealed partial class PlatformGames(PlatformAccounts accounts, GameManager
             // Reconstruction: GameDTO.expiryTime is the milliseconds a lobby has left (PracticeGameManager counts it down and
             // the client has a 'Lobby Expired' dialog), but retail's lobby lifetime is not recoverable; 30 minutes is a guess.
             { Created = _clock.GetUtcNow(), Deadline = _clock.GetUtcNow().AddMinutes(30),
-              MapId = mapId, ConfigId = configId, SpectatorMode = spectatorGrid is null ? "NONE" : spectators,
+              HonorBadges = HonorBadges, MapId = mapId, ConfigId = configId, SpectatorMode = spectatorGrid is null ? "NONE" : spectators,
               Mode = mode == Amberline.Core.GameMaps.ModeOf(mapId) ? null : mode };
             game.Members.Add(OfferedSeat(new(account, Team.Order) { Joined = _clock.GetUtcNow() }, mapId));
             _lobbies.Add(game.Id, game);
@@ -2257,6 +2261,7 @@ public sealed partial class PlatformGames(PlatformAccounts accounts, GameManager
         var game = new Lobby(id, $"{rule.GameName} {id}", "", picked[0].AccountId, 2 * rule.TeamSize)
         {
             QueueId = rule.Id,
+            HonorBadges = HonorBadges,
             MapId = rule.MapId,
             ConfigId = rule.ConfigId,
             Created = now,
@@ -2476,22 +2481,27 @@ public sealed partial class PlatformGames(PlatformAccounts accounts, GameManager
     /// every create) up to the host's 30-minute waiting limit. Ended this way it is TERMINATED_IN_ERROR, which AIR still waiting on that
     /// game (its state START_REQUESTED) turns into the stock error notice and a return home (MasterGameController currentGame setter).
     /// </para>
+    /// <para>
+    /// 1.0.0.150 line, NOT RETAIL (owner decision, 27 December 2026): any other game (two or more humans, or matchmade) that no human ever
+    /// connected to ends at <see cref="TutorialJoinLimit"/> as well, instead of the host's 30-minute waiting limit. Once one human has
+    /// connected, that game is kept for its players as before.
+    /// </para>
     /// </summary>
     public static bool PlayerLeftGame(Lobby game, RemoteGame remote, DateTimeOffset now)
     {
-        if (!IsSoloHumanGame(game) || game.Result is not null || remote.State is not ("Starting" or "Waiting for players" or "Playing"))
-            return false;
+        if (game.Result is not null || remote.State is not ("Starting" or "Waiting for players" or "Playing")) return false;
         if (remote.Seats.Any(seat => !seat.Player.IsBot && seat.Connected)) { game.PlayerConnected = true; return false; }
-        return game.PlayerConnected || now - game.Launched >= TutorialJoinLimit;
+        if (IsSoloHumanGame(game)) return game.PlayerConnected || now - game.Launched >= TutorialJoinLimit;
+        return !game.PlayerConnected && remote.State != "Playing" && now - game.Launched >= TutorialJoinLimit;
     }
 
-    /// <summary>The games <see cref="PlayerLeftGame"/> ends when their human leaves: a tutorial, or a custom game with one human.</summary>
+    /// <summary>The games <see cref="PlayerLeftGame"/> ends as soon as their human leaves: a tutorial, or a custom game with one human.</summary>
     private static bool IsSoloHumanGame(Lobby game) =>
         game.GameMode == GameMaps.TutorialMode || !game.IsMatchmade && game.Members.Count == 1;
 
     /// <summary>
     /// Batch 686b: how long a launched tutorial waits for its player's first connection (1.0.0.150 line: a custom game with one human
-    /// too, see <see cref="PlayerLeftGame"/>). Reconstruction: retail's limit is not recovered; three minutes is the owner's
+    /// too, then every game nobody joined, see <see cref="PlayerLeftGame"/>). Reconstruction: retail's limit is not recovered; three minutes is the owner's
     /// (4 November 2026), against the host's own 30-minute waiting limit for every game.
     /// </summary>
     public static readonly TimeSpan TutorialJoinLimit = TimeSpan.FromMinutes(3);
