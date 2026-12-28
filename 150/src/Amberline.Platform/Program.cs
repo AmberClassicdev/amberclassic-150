@@ -180,7 +180,7 @@ public static class Program
         accounts.RetireRunes(Console.Out);
         // NOT RETAIL (batch 751): retail had no host switch for skins, RP or champions; the store's live controls start from platform.json (a file without the fields: all on).
         accounts.Controls = PlatformControls.From(settings);
-        await using var manager = new GameManager(hostSettings, Path.Combine(home, "games"));
+        await using var manager = new GameManager(hostSettings, Path.Combine(home, "games")) { SeatKeys = true };
         // Batch 846: the spectator grid (127.0.0.1:8088, bound when the first spectated game registers); streams an earlier run left go now.
         SpectatorGrid.DeleteLeftovers(Path.Combine(home, "games"));
         // DIAGNOSTICS (batch 878): a throwaway Platform (host/tools/air-page-shots.ps1) keeps its grid off the client's 8088, which is the
@@ -205,6 +205,10 @@ public static class Program
         // 1.0.0.150 line: AIR 1.70's mastery pages, kept beside the accounts (PlatformMasteryBooks).
         var kudos = new PlatformKudos(home);
         games.HonorBadges = kudos.Badges;
+        // NOT RETAIL: the host's notes and suspensions (HostUserPage); a suspended login is refused at every sign-in until its time is over.
+        var records = new HostUserRecords(home);
+        accounts.Suspended = records.IsSuspended;
+        accounts.Forget = user => { records.Forget(user.Id); kudos.MoveBadges(user.Summoner, null); };
         var services = new PlatformServices(accounts, sessions, games, settings.HttpPort, new PlatformMasteryBooks(home), kudos);
         await using var chat = new AirXmppHost(accounts, sessions, Path.Combine(home, "social"), settings.XmppPort);
         chat.ActiveChampion = games.ActivePresenceChampion;
@@ -217,7 +221,7 @@ public static class Program
         // NOT RETAIL: the friend's tunnel bearer tokens, persisted beside the host certificate (see AirRemoteAccess). Batch 748: a token
         // counts only while its login exists and is not disabled, so a revoke that was never saved cannot bring a deleted or disabled login's
         // tunnel back (the tunnels, their sign-in check and the ladder all ask AccountFor).
-        var remoteAccess = new AirRemoteAccess(remoteDirectory) { Allowed = id => accounts.Find(id) is { AccessRemovedAt: null } };
+        var remoteAccess = new AirRemoteAccess(remoteDirectory) { Allowed = id => accounts.Find(id) is { AccessRemovedAt: null } && !records.IsSuspended(id) };
         var stay = new StaySignedIn(remoteDirectory);
         var pin = tls.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
         // NOT RETAIL: people register themselves on the friends' port while Settings' switch is on (HostSelfRegistration); home mode only.
@@ -297,6 +301,13 @@ public static class Program
             signUp: signUp, board: games.HostBoard, endGame: id => manager.StopAsync(new HostGuest("", "", "", Admin: true), id), demoData: host.DemoData,
             oldShortcuts: oldShortcuts)
             { Support = HostSupport.For(host, settings, manager, accounts, sessions) };
+        // First, so every limit below counts the visitor and not the proxy.
+        app.Use((context, next) =>
+        {
+            if (context.Connection.LocalPort == settings.RemotePort)
+                context.Connection.RemoteIpAddress = VisitorAddress(context.Connection.RemoteIpAddress, context.Request.Headers["X-Forwarded-For"]);
+            return next(context);
+        });
         UseRegistrationProxy(app, settings);
         app.UseRateLimiter();
         app.Use(async (context, next) =>
@@ -341,7 +352,9 @@ public static class Program
         if (host is not null) HostUpdates.Map(app, host, () => HostDashboard.RunningGames(manager).Count);
         // NOT RETAIL: Users and Add a user: the logins, their status and actions, and the invite link, under the gated /host pages.
         if (host is not null) HostInvite.Map(app, host, () => steps!.PublicHost, () => steps!.ServerName, accounts, sessions, remoteAccess,
-            settings.RemotePort, pin, signUp, games, chat, copy, oldShortcuts);
+            settings.RemotePort, pin, signUp, games, chat, copy, oldShortcuts,
+            // NOT RETAIL, 1.0.0.150 line: each user's own page and the Honor ribbons.
+            new HostUserPage(host, accounts, sessions, remoteAccess, games, chat, kudos, records, (account, body) => rtmp.Push(account, body, "cn")).Map(app));
         signUp?.Map(app);
         accountPage?.Map(app);
         share?.Map(app);
@@ -407,6 +420,18 @@ public static class Program
     public const string LoginQueuePath = "/login-queue/rest/queue/authenticate";
 
     /// <summary>
+    /// NOT RETAIL: the address the limits count for a request on the friends' port. A web server on this PC (the public website's reverse
+    /// proxy) passes the visitor's address in X-Forwarded-For; only a loopback peer is believed, and only the last entry, the one that
+    /// proxy wrote itself. Anything else keeps the connection's own address.
+    /// </summary>
+    public static IPAddress? VisitorAddress(IPAddress? peer, IEnumerable<string?> forwardedFor)
+    {
+        if (peer is null || !IPAddress.IsLoopback(peer)) return peer;
+        var last = forwardedFor.LastOrDefault()?.Split(',')[^1].Trim();
+        return IPAddress.TryParse(last, out var visitor) ? visitor : peer;
+    }
+
+    /// <summary>
     /// The global per-address request limit: 180 requests a minute, except the public-port caps below.
     /// NOT RETAIL: security additions for the public port (retail served this art and no companion at all). The images
     /// (<c>/img</c>, <c>/store/img</c>, <c>/store/art</c>) get a bucket of 1000 refilled at 20 a second, enough for a whole
@@ -456,10 +481,13 @@ public static class Program
         var payload = context.Request.HasFormContentType
             ? (await context.Request.ReadFormAsync(context.RequestAborted))["payload"].ToString() : "";
         var split = payload.IndexOf(",password=", StringComparison.Ordinal);
-        var account = payload.StartsWith("user=", StringComparison.Ordinal) && split >= 5
-            ? accounts.Authenticate(payload[5..split], payload[(split + 10)..])
+        var typed = payload.StartsWith("user=", StringComparison.Ordinal) && split >= 5 ? payload[5..split] : null;
+        // Counted before the check, so attempts sent at the same time cannot pass the throttle together.
+        if (remote?.Begin(address, typed) is { } held && held > TimeSpan.Zero) return AttemptRateTooFast(held);
+        var account = typed is not null
+            ? accounts.Authenticate(typed, payload[(split + 10)..])
             : stay is not null && StaySignedIn.TokenOf(payload) is { } kept ? stay.AccountFor(kept, accounts.Stored) : null;
-        if (account is null) remote?.Failed(address);
+        if (account is not null) remote?.Succeeded(address, typed);
         // LoginView handles credential failures through HTTP 403. A successful
         // HTTP response with FAILED never opens the alert that re-enables input.
         return account is null
